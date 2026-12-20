@@ -331,6 +331,7 @@ input:focus, select:focus { border-color: var(--yellow); outline: none; }
 .fix-opts { display: grid; gap: 10px; margin-bottom: 4px; }
 /* Fix window: wide enough for an ArchiveXL error line to sit on one line */
 .modal.fix-modal { width: min(1400px, 96vw); }
+.split-note .split-btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .fix-err-h { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 0 6px; }
 .fix-lines { font-family: var(--mono); font-size: 11.5px; line-height: 1.6; max-height: 42vh; overflow: auto;
   border: 1px solid var(--graphite); background: var(--surface); padding: 6px 0; margin-bottom: 16px; }

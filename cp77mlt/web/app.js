@@ -1129,7 +1129,7 @@ RENDER.logs = async (el, opts = {}) => {
     $("#lvName").textContent = current.name;
     const lines = S.errorsOnly ? current.lines.filter((l) => l.k) : current.lines;
     const pre = $("#lvText");
-    pre.innerHTML = lines.length ? lines.map((l) => `<div class="${l.k || ""}">${esc(l.t) || " "}${l.m ? `<button class="lmod" data-k="${esc(l.m)}" title="Show this mod">${esc(l.mn)}</button>` : ""}</div>`).join("") : `<div class="muted">No errors or warnings in this log.</div>`;
+    pre.innerHTML = lines.length ? lines.map((l) => `<div class="${l.k || ""}">${esc(l.t) || " "}${l.m ? `<button class="lmod" data-k="${esc(l.m)}" title="${l.mp ? `Part of ${esc(l.mn)}. ` : ""}Show this mod">${esc(l.mp || l.mn)}</button>` : ""}</div>`).join("") : `<div class="muted">No errors or warnings in this log.</div>`;
     $$(".lmod", pre).forEach((b) => (b.onclick = () => (drawerShows(b.dataset.k) ? closeDrawer() : openDrawer(b.dataset.k))));
     if (restore) { pre.scrollTop = restore.bottom ? pre.scrollHeight : restore.top; return; }
     const first = $("div.error", pre); if (first && !S.errorsOnly) first.scrollIntoView({ block: "center" });
@@ -1197,7 +1197,7 @@ async function renderCulprits(cached = false) {
   if (!list.length) { host.innerHTML = ""; return; }
   host.innerHTML = `<div class="panel culprits"><h2>Mods named in errors <span class="hint">${plural(list.length, "mod")} · from the last game session</span></h2>
     <div class="crows">${list.map((c) => `<div class="crow" data-k="${esc(c.key)}">
-      <button class="link plain cname" title="Show files and details"><b>${esc(c.name)}</b></button>
+      <button class="link plain cname" title="Show files and details"><b>${esc(culpritName(c))}</b></button>${partsNote(c)}
       <span class="cerr">${plural(c.errors, "error")}</span>${c.warnings ? ` <span class="muted small">${plural(c.warnings, "warning")}</span>` : ""}
       <span class="muted small">in ${esc(c.logs.join(", "))}</span>
       ${!c.enabled ? `<span class="tag">Disabled</span>` : ""}${c.update?.update ? `<span class="tag upd-tag">Update ${esc(c.update.latest)}</span>` : ""}
@@ -1208,6 +1208,25 @@ async function renderCulprits(cached = false) {
     $(".cname", row).onclick = () => (drawerShows(k) ? closeDrawer() : openDrawer(k));
     $("[data-fix]", row).onclick = () => openFix(k);
   });
+}
+/* Fix window: the errors come from one part of a grouped mod. Parts are grouped because they're
+   linked to the same Nexus page; if one is really a separate mod, removing its link splits it out. */
+function splitNote(c) {
+  const ps = errParts(c);
+  if (!ps.length) return "";
+  const nx = c.nexus_id ? ` (#${c.nexus_id})` : "";
+  return `<div class="note split-note">${ps.length === 1 ? `These errors come from <b>${esc(ps[0].label)}</b>, one of the ${c.group_parts} parts`
+      : `These errors come from ${ps.map((p) => `<b>${esc(p.label)}</b>`).join(" and ")}, ${ps.length} of the ${c.group_parts} parts`}
+    grouped into this mod${c.manual_group ? " (you grouped them)" : ` because they're linked to the same Nexus page${esc(nx)}`}.
+    ${c.manual_group ? "" : `If ${ps.length === 1 ? "it's" : "one is"} actually a separate mod, list it on its own so you can update or disable it separately.
+    <div class="split-btns">${ps.map((p) => `<button class="btn small" data-split="${esc(p.member)}">List ${esc(p.label)} separately</button>`).join("")}</div>`}</div>`;
+}
+/* errors from one part of a mod made of several grouped parts */
+function errParts(c) { return c.group_parts ? (c.parts || []).filter((p) => p.errors || p.warnings) : []; }
+// The file named in the error comes first; the mod it's grouped into is secondary.
+function culpritName(c) { const ps = errParts(c); return ps.length ? ps.map((p) => p.label).join(", ") : c.name; }
+function partsNote(c) {
+  return errParts(c).length ? ` <span class="muted small" title="Grouped into this mod because both are linked to the same Nexus page">part of ${esc(c.name)}</span>` : "";
 }
 function bugReportText(c) {
   const g = S.boot.game || {};
@@ -1228,14 +1247,15 @@ function openFix(key) {
   else if (c.nexus_id) upd = `<button class="btn" data-go="nexus">Connect Nexus</button><p>Log in to Nexus to check this mod for updates.</p>`;
   else upd = `<button class="btn" id="fxLink">Find it on Nexus</button><p>This mod isn't linked to a Nexus page yet, so updates can't be checked.</p>`;
   const dis = c.source === "vortex" ? `<button class="btn" disabled>Disable mod</button><p>Vortex manages this mod. Disable it in Vortex.</p>`
-    : c.enabled ? `<button class="btn danger" id="fxOff">Disable mod</button><p>Turns it off without deleting anything. Its files move to <b>Temporarily Disabled Mods</b>. You can enable it again any time.</p>`
+    : c.enabled ? `<button class="btn danger" id="fxOff">Disable mod</button><p>Turns it off without deleting anything${c.group_parts ? `, <b>all ${c.group_parts} parts</b> of it` : ""}. Its files move to <b>Temporarily Disabled Mods</b>. You can enable it again any time.</p>`
       : `<button class="btn" disabled>Disabled</button><p>Already off. The error is from a session when it was still on.</p>`;
   const bugUrl = c.nexus_id ? `https://www.nexusmods.com/cyberpunk2077/mods/${c.nexus_id}?tab=bugs` : c.github ? `https://github.com/${c.github}/issues` : null;
   const bug = bugUrl ? `<button class="btn" id="fxBug">Report a bug</button><p>Opens the mod's ${c.nexus_id ? "Bugs tab on Nexus" : "GitHub issues"} and copies the error lines and your game version, ready to paste.</p>`
     : `<button class="btn" disabled>Report a bug</button><p>Link the mod to Nexus or GitHub to report it to the author.</p>`;
-  modal(`<h3>Fix ${esc(c.name)}</h3>
+  modal(`<h3>Fix ${esc(culpritName(c))}</h3>${errParts(c).length ? `<p class="muted small" style="margin-top:-6px">Part of ${esc(c.name)}</p>` : ""}
     <p class="muted">${plural(c.errors, "error")} in ${esc(c.logs.join(", "))}${c.version ? ` · installed ${esc(c.version)}` : ""}.</p>
     ${c.changed_since ? `<div class="note">This mod changed after the log was written. Launch the game again first to see if it's already fixed.</div>` : ""}
+    ${splitNote(c)}
     <div class="fix-err-h"><span class="muted small">${c.lines.length < c.errors ? `First ${c.lines.length} of ${c.errors} error lines` : plural(c.lines.length, "error line")} · select text and press Ctrl+C, or right-click to copy</span>
       <button class="btn small" id="fxCopy" title="Copy every error line for this mod">Copy all errors</button></div>
     <div class="fix-lines selectable" data-all="${esc(c.lines.join("\n"))}">${c.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>
@@ -1245,6 +1265,14 @@ function openFix(key) {
     const fl = $(".fix-lines", m); requestAnimationFrame(() => { fl.scrollLeft = 0; });
     $("#fxCopy", m).onclick = () => navigator.clipboard.writeText(c.lines.join("\n"))
       .then(() => toast(`Copied ${plural(c.lines.length, "error line")}.`, "ok", 2500));
+    $$("[data-split]", m).forEach((b) => (b.onclick = async () => {
+      const p = (c.parts || []).find((x) => x.member === b.dataset.split);
+      if (!result(await call("nexus_unlink", b.dataset.split), `${p ? p.label : "That part"} is now listed as its own mod.`)) return;
+      close();
+      await refreshMods(true); await loadCulprits();
+      if (S.page === "logs") await RENDER.logs($("#page"), { refresh: true });
+      if ($("#modsTable")) renderModsTable();
+    }));
     if ($("#fxUpd", m)) $("#fxUpd", m).onclick = () => { close(); doUpdate(key, async () => { await loadCulprits(); if (drawerShows(key)) openDrawer(key); }); };
     if ($("#fxChk", m)) $("#fxChk", m).onclick = async () => { close(); startTask(await call("nexus_check_updates", [key]), again); };
     if ($("#fxLink", m)) $("#fxLink", m).onclick = () => { close(); openDrawer(key); };
