@@ -1,8 +1,10 @@
-"""Protect the Nexus API key at rest with Windows DPAPI (per-user encryption).
+"""Protect the Nexus sign-in at rest with Windows DPAPI (per-user encryption).
 
-Calls crypt32.dll directly through ctypes, so pywin32 isn't required (v3.0
-relied on pywin32, which isn't always importable in frozen builds). On
-non-Windows (development only) the value is merely base64-encoded.
+Calls crypt32.dll directly through ctypes, so pywin32 isn't required.
+
+There is deliberately no fallback: if DPAPI isn't available or fails, protect() raises
+SecureStorageError and the caller keeps the sign-in in memory for this session only.
+Nothing is ever written to disk in plain or merely encoded (base64) form.
 """
 from __future__ import annotations
 
@@ -10,7 +12,10 @@ import base64
 import sys
 
 _PREFIX_DPAPI = "dpapi:"
-_PREFIX_PLAIN = "b64:"
+
+
+class SecureStorageError(Exception):
+    """Secure storage is unavailable; the secret was not stored."""
 
 
 def _dpapi(data: bytes, protect: bool) -> bytes:
@@ -37,26 +42,41 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
         kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
+def _encrypt(raw: bytes) -> bytes:
+    if sys.platform != "win32":
+        raise SecureStorageError("Secure credential storage is only available on Windows.")
+    return _dpapi(raw, True)
+
+
+def _decrypt(blob: bytes) -> bytes:
+    if sys.platform != "win32":
+        raise SecureStorageError("Secure credential storage is only available on Windows.")
+    return _dpapi(blob, False)
+
+
 def protect(secret: str) -> str:
+    """Encrypt for storage. Raises SecureStorageError instead of ever storing it unprotected."""
     if not secret:
         return ""
-    raw = secret.encode("utf-8")
-    if sys.platform == "win32":
-        try:
-            return _PREFIX_DPAPI + base64.b64encode(_dpapi(raw, True)).decode("ascii")
-        except Exception:
-            pass
-    return _PREFIX_PLAIN + base64.b64encode(raw).decode("ascii")
+    try:
+        blob = _encrypt(secret.encode("utf-8"))
+    except SecureStorageError:
+        raise
+    except Exception as e:
+        raise SecureStorageError(f"Windows couldn't encrypt your sign-in ({e}).") from e
+    return _PREFIX_DPAPI + base64.b64encode(blob).decode("ascii")
 
 
 def unprotect(stored: str) -> str:
-    if not stored:
+    """Decrypt a stored value. Anything that isn't DPAPI-protected (including the base64 values
+    older builds wrote when DPAPI failed) is treated as absent."""
+    if not stored or not stored.startswith(_PREFIX_DPAPI):
         return ""
     try:
-        if stored.startswith(_PREFIX_DPAPI):
-            return _dpapi(base64.b64decode(stored[len(_PREFIX_DPAPI):]), False).decode("utf-8")
-        if stored.startswith(_PREFIX_PLAIN):
-            return base64.b64decode(stored[len(_PREFIX_PLAIN):]).decode("utf-8")
+        return _decrypt(base64.b64decode(stored[len(_PREFIX_DPAPI):])).decode("utf-8")
     except Exception:
         return ""
-    return ""
+
+
+def is_protected(stored: str) -> bool:
+    return bool(stored) and stored.startswith(_PREFIX_DPAPI)

@@ -1,11 +1,18 @@
 """Nexus Mods API client (v1 REST for account, files, tracking and downloads; v2 GraphQL for search
 and Browse listings).
 
-Sign-in:
-* OAuth 2.0 with PKCE ("Log in with Nexus Mods" in the browser), see oauth.py. Needs the client ID
-  Nexus issues to registered apps.
-* Personal API key: for testing builds only, before the OAuth client ID is set. The Nexus API
-  Acceptable Use Policy says personal keys aren't for public-facing apps.
+Sign-in is OAuth 2.0 with PKCE only ("Log in with Nexus Mods" in the browser), see oauth.py.
+Personal API keys are not supported.
+
+Request discipline (Nexus API Acceptable Use Policy):
+* Every request goes to the API (api.nexusmods.com). There is no website-search fallback and no
+  alternative endpoint is ever tried when a request fails.
+* An HTTP 429 stops all API and GraphQL requests from this app until the reset time Nexus gives
+  (Retry-After or the X-RL reset headers). Every later call raises NexusRateLimited without
+  touching the network, so whatever operation was running stops.
+* Each GraphQL operation is a single fixed query: no retries with other query shapes.
+* Results are cached. Update checks use the "updated in the last month" list (one request) to
+  decide which mods need fresh details at all.
 
 Free accounts can identify, track and check for updates. Downloading files through the API is a
 Nexus Premium feature; free users use "Mod Manager Download" on the site (nxm:// links).
@@ -28,40 +35,63 @@ from .nexus_health import NexusServiceError, diagnose, health, host_of
 
 API = "https://api.nexusmods.com/v1"
 GRAPHQL = "https://api.nexusmods.com/v2/graphql"
-LEGACY_SEARCH = "https://search.nexusmods.com/mods"
-GAME_NUMERIC_ID = 3333  # Nexus game id for cyberpunk2077 (used by the website search and file previews)
 GAME = "cyberpunk2077"
-API_KEY_PAGE = "https://next.nexusmods.com/settings/api-keys"
 API_HOSTS = {"api.nexusmods.com"}   # the only hosts that ever receive the user's credentials
+DEFAULT_RATE_BLOCK = 15 * 60        # pause after a 429 that carries no reset time
+MAX_RATE_BLOCK = 25 * 3600
 
 
 class NexusError(Exception):
     pass
 
 
+class NexusRateLimited(NexusError):
+    """Nexus returned HTTP 429 (or the quota is used up). Callers must stop the operation."""
+
+    def __init__(self, until: float):
+        self.until = until
+        mins = max(1, round((until - time.time()) / 60))
+        when = f"about {mins} minute{'s' if mins != 1 else ''}" if mins < 90 else f"about {round(mins / 60)} hours"
+        super().__init__(f"Nexus API rate limit reached. Nexus requests are paused for {when}.")
+
+
+# One pause shared by every client in the process, so signing in again doesn't bypass it.
+_rate_block = {"until": 0.0}
+
+
+def rate_limited_until() -> float:
+    return _rate_block["until"] if _rate_block["until"] > time.time() else 0.0
+
+
+def _parse_reset(v) -> float | None:
+    if not v:
+        return None
+    s = re.sub(r"\s+([+-]\d{2}:?\d{2})$", r"\1", str(v).strip())
+    return to_timestamp(s)
+
+
+def _block_until(headers) -> float:
+    now = time.time()
+    ra = (headers.get("Retry-After") or "").strip()
+    until = None
+    if ra.isdigit():
+        until = now + int(ra)
+    elif headers.get("X-RL-Daily-Remaining") == "0" and headers.get("X-RL-Hourly-Remaining") in ("0", None):
+        until = _parse_reset(headers.get("X-RL-Hourly-Reset")) or _parse_reset(headers.get("X-RL-Daily-Reset"))
+    else:
+        until = _parse_reset(headers.get("X-RL-Hourly-Reset"))
+    if not until or until <= now:
+        until = now + DEFAULT_RATE_BLOCK
+    return min(until, now + MAX_RATE_BLOCK)
+
+
 # Identifies the app on every request, as the Nexus API Acceptable Use Policy asks. Requests to
-# hosts other than the API (website search, file previews, downloads) get these but never the key.
+# hosts other than the API (file previews, downloads) get these but never the sign-in.
 APP_HEADERS = {
     "Application-Name": APP_NAME,
     "Application-Version": APP_VERSION,
     "User-Agent": f"{APP_NAME.replace(' ', '')}/{APP_VERSION}",
 }
-
-
-class KeyAuth(requests.auth.AuthBase):
-    """Personal API key (testing builds)."""
-    kind = "key"
-
-    def __init__(self, api_key: str):
-        self.api_key = api_key
-
-    def __call__(self, r):
-        if urlparse(r.url).hostname in API_HOSTS:
-            r.headers["apikey"] = self.api_key
-        return r
-
-    def refresh(self) -> bool:
-        return False
 
 
 class OAuthAuth(requests.auth.AuthBase):
@@ -87,16 +117,25 @@ class OAuthAuth(requests.auth.AuthBase):
             return False
 
 
+# GraphQL: one fixed query per operation.
+_GAME_FILTER = "gameDomainName: [{ value: $g, op: EQUALS }]"
+_NAME_FIELDS = "modId name version adultContent"
+_CARD_FIELDS = "modId name createdAt endorsements summary pictureUrl author version updatedAt adultContent status"
+_Q_SEARCH = ("query Search($g: String!, $t: String!, $n: Int!) { mods(filter: { " + _GAME_FILTER +
+             ", name: [{ value: $t, op: WILDCARD }] }, count: $n) { nodes { %s } } }")
+_Q_LIST = ("query List($g: String!, $o: Int!, $n: Int!) { mods(filter: { " + _GAME_FILTER +
+           " }, sort: [{ %s: { direction: DESC } }], count: $n, offset: $o) { nodes { " + _CARD_FIELDS + " } } }")
+
+
 class NexusClient:
-    def __init__(self, auth: "KeyAuth | OAuthAuth | str", cache_path: str | None = None):
-        if isinstance(auth, str):
-            auth = KeyAuth(auth)
+    def __init__(self, auth: OAuthAuth, cache_path: str | None = None):
         self.auth = auth
-        self.include_adult = False   # website search fallback; follows the user's setting
+        self.include_adult = False   # adult mods in search results; follows the user's setting
         self.session = requests.Session()
         self.session.auth = auth
         self.session.headers.update({**APP_HEADERS, "Accept": "application/json"})
         self.rate = {"daily": None, "hourly": None}
+        self.requests_made = 0       # API + GraphQL requests this session (shown in logs/tests)
         self.cache_path = cache_path
         self._cache_lock = threading.Lock()
         self._cache = self._load_cache()
@@ -120,34 +159,59 @@ class NexusClient:
                 json.dump(self._cache, f)
             os.replace(tmp, self.cache_path)
 
-    def _req(self, method: str, path: str, _retry: bool = True, **kw):
-        try:
-            r = self.session.request(method, API + path, timeout=20, **kw)
-        except requests.RequestException as e:
-            d = diagnose(API, e, what="The Nexus Mods API")
-            health.record_failure(d)
-            raise NexusError(d["message"]) from e
-        if r.status_code >= 500:
-            d = diagnose(API, status=r.status_code, what="The Nexus Mods API")
-            health.record_failure(d)
-            raise NexusError(d["message"])
-        health.record_success(host_of(API))
+    @staticmethod
+    def _check_block() -> None:
+        until = rate_limited_until()
+        if until:
+            raise NexusRateLimited(until)
+
+    def _rate_limited(self, headers) -> None:
+        until = _block_until(headers)
+        _rate_block["until"] = max(_rate_block["until"], until)
+        raise NexusRateLimited(_rate_block["until"])
+
+    def _note_rate(self, headers) -> None:
         for hdr, key in (("X-RL-Daily-Remaining", "daily"), ("X-RL-Hourly-Remaining", "hourly")):
-            if hdr in r.headers:
+            if hdr in headers:
                 try:
-                    self.rate[key] = int(r.headers[hdr])
+                    self.rate[key] = int(headers[hdr])
                 except ValueError:
                     pass
+        # quota used up: pause now instead of spending a request on a certain 429
+        if self.rate["daily"] == 0 and self.rate["hourly"] == 0:
+            until = _parse_reset(headers.get("X-RL-Hourly-Reset")) or time.time() + DEFAULT_RATE_BLOCK
+            _rate_block["until"] = max(_rate_block["until"], min(until, time.time() + MAX_RATE_BLOCK))
+
+    def _send(self, method: str, url: str, _retry: bool = True, **kw):
+        """One request to the Nexus API host, with the shared 429 / 401 / 5xx handling."""
+        self._check_block()
+        self.requests_made += 1
+        try:
+            r = self.session.request(method, url, **kw)
+        except requests.RequestException as e:
+            d = diagnose(url, e, what="The Nexus Mods API")
+            health.record_failure(d)
+            raise NexusError(d["message"]) from e
+        if r.status_code == 429:
+            self._rate_limited(r.headers)
+        if r.status_code >= 500:
+            d = diagnose(url, status=r.status_code, what="The Nexus Mods API")
+            health.record_failure(d)
+            raise NexusError(d["message"])
+        health.record_success(host_of(url))
+        self._note_rate(r.headers)
         if r.status_code == 401:
             if _retry and self.auth.refresh():   # access token expired early: refresh once and retry
-                return self._req(method, path, _retry=False, **kw)
+                return self._send(method, url, _retry=False, **kw)
             raise NexusError("Nexus rejected your sign-in. Log in again.")
+        return r
+
+    def _req(self, method: str, path: str, **kw):
+        r = self._send(method, API + path, timeout=20, **kw)
         if r.status_code == 403:
             raise NexusError("Nexus refused this request (Premium may be required).")
         if r.status_code == 404:
             return None
-        if r.status_code == 429:
-            raise NexusError("Nexus API rate limit reached. Try again later.")
         if r.status_code >= 400:
             raise NexusError(f"Nexus API error {r.status_code}: {r.text[:200]}")
         if not r.content:
@@ -157,11 +221,24 @@ class NexusClient:
         except ValueError:
             return {}
 
-    def _cached(self, key: str, ttl: int, fetch):
+    def _gql(self, query: str, variables: dict, timeout: int = 25) -> dict:
+        """A single GraphQL request. Errors raise; nothing is retried with another query."""
+        r = self._send("POST", GRAPHQL, json={"query": query, "variables": variables}, timeout=timeout)
+        try:
+            body = r.json()
+        except ValueError:
+            raise NexusError(f"Nexus returned an unreadable response (HTTP {r.status_code}).")
+        if r.status_code >= 400 or body.get("errors"):
+            msg = ((body.get("errors") or [{}])[0] or {}).get("message") or f"HTTP {r.status_code}"
+            raise NexusError(f"Nexus search failed: {msg}")
+        return body.get("data") or {}
+
+    def _cached(self, key: str, ttl: int, fetch, since: float | None = None):
+        """Cached value younger than ttl (and, with since, fetched after that time)."""
         now = time.time()
         with self._cache_lock:
             hit = self._cache.get(key)
-        if hit and now - hit["t"] < ttl:
+        if hit and now - hit["t"] < ttl and (since is None or hit["t"] >= since):
             return hit["v"]
         val = fetch()
         with self._cache_lock:
@@ -169,26 +246,25 @@ class NexusClient:
         self._save_cache()
         return val
 
+    def has_cached(self, key: str) -> bool:
+        with self._cache_lock:
+            return key in self._cache
+
     # -- endpoints ------------------------------------------------------------
     def validate(self) -> dict:
-        if self.auth.kind == "oauth":
-            try:
-                return oauth.userinfo({"access_token": self.auth.store.access_token()})
-            except oauth.OAuthError as e:
-                raise NexusError(str(e)) from e
-        data = self._req("GET", "/users/validate.json")
-        if not data:
-            raise NexusError("API key could not be validated.")
-        return {"name": data.get("name"), "user_id": data.get("user_id"),
-                "is_premium": bool(data.get("is_premium")), "is_supporter": bool(data.get("is_supporter")),
-                "avatar": data.get("profile_url")}
+        self._check_block()
+        try:
+            return oauth.userinfo({"access_token": self.auth.store.access_token()})
+        except oauth.OAuthError as e:
+            raise NexusError(str(e)) from e
 
-    def mod(self, mod_id: int, ttl: int = 3600) -> dict | None:
-        return self._cached(f"mod:{mod_id}", ttl, lambda: self._req("GET", f"/games/{GAME}/mods/{mod_id}.json"))
+    def mod(self, mod_id: int, ttl: int = 3600, since: float | None = None) -> dict | None:
+        return self._cached(f"mod:{mod_id}", ttl, lambda: self._req("GET", f"/games/{GAME}/mods/{mod_id}.json"),
+                            since)
 
-    def files(self, mod_id: int, ttl: int = 3600) -> dict | None:
+    def files(self, mod_id: int, ttl: int = 3600, since: float | None = None) -> dict | None:
         return self._cached(f"files:{mod_id}", ttl,
-                            lambda: self._req("GET", f"/games/{GAME}/mods/{mod_id}/files.json"))
+                            lambda: self._req("GET", f"/games/{GAME}/mods/{mod_id}/files.json"), since)
 
     def md5_search(self, md5: str) -> list:
         return self._cached(f"md5:{md5}", 30 * 86400,
@@ -224,8 +300,11 @@ class NexusClient:
         self._req("DELETE", "/user/tracked_mods.json", params={"domain_name": GAME}, data={"mod_id": mod_id})
         self._tracked_edit(mod_id, False)
 
+    UPDATED_TTL = 900
+
     def updated(self, period: str = "1m") -> list[dict]:
-        return self._cached(f"updated:{period}", 900,
+        """Mods with any activity in the period: [{mod_id, latest_file_update, latest_mod_activity}]."""
+        return self._cached(f"updated:{period}", self.UPDATED_TTL,
                             lambda: self._req("GET", f"/games/{GAME}/mods/updated.json", params={"period": period}) or [])
 
     def download_links(self, mod_id: int, file_id: int, key: str | None = None,
@@ -241,143 +320,66 @@ class NexusClient:
                 return f
         return None
 
-    # v2 GraphQL name search. The schema is undocumented and has changed shape over time,
-    # so try the known filter syntaxes and remember whichever one the server accepts.
-    _SEARCH_VARIANTS = [
-        "filter: { gameDomainName: [{ value: $g, op: EQUALS }], name: [{ value: $t, op: WILDCARD }] }",
-        "filter: { gameDomain: { value: $g, op: EQUALS }, name: { value: $t, op: WILDCARD } }",
-        "filter: { gameDomainName: [{ value: $g, op: EQUALS }], nameStemmed: [{ value: $t, op: MATCHES }] }",
-    ]
-    _search_variant: int | None = None
+    # -- GraphQL ----------------------------------------------------------------
+    SEARCH_TTL = 86400
 
-    def search(self, term: str, count: int = 10) -> list[dict]:
-        def run(idx: int):
-            q = ("query Search($g: String!, $t: String!) { mods(" + self._SEARCH_VARIANTS[idx]
-                 + f", count: {count}) {{ nodes {{ modId name version updatedAt }} }} }}")
-            wildcard = f"*{term}*" if "WILDCARD" in self._SEARCH_VARIANTS[idx] else term
-            try:
-                r = self.session.post(GRAPHQL, json={"query": q, "variables": {"g": GAME, "t": wildcard}}, timeout=20)
-            except requests.RequestException as e:
-                raise NexusError(f"Could not reach Nexus Mods: {e}") from e
-            if r.status_code == 429:
-                raise NexusError("Nexus API rate limit reached. Try again later.")
-            try:
-                body = r.json()
-            except ValueError:
-                return None
-            nodes = ((body.get("data") or {}).get("mods") or {}).get("nodes")
-            if body.get("errors") or nodes is None:
-                return None
-            return [{"mod_id": n.get("modId"), "name": n.get("name"), "version": n.get("version")}
-                    for n in nodes if n.get("modId")]
+    def search(self, term: str, count: int = 20, cards: bool = False) -> list[dict]:
+        """Name search (one GraphQL request, cached for a day). cards=True returns Browse card fields."""
+        term = (term or "").strip()
+        if not term:
+            return []
+        fields = _CARD_FIELDS if cards else _NAME_FIELDS
 
-        def cached():
-            order = [self._search_variant] if self._search_variant is not None else []
-            order += [i for i in range(len(self._SEARCH_VARIANTS)) if i not in order]
-            for idx in order:
-                res = run(idx)
-                if res is not None:
-                    NexusClient._search_variant = idx
-                    return res
-            raise NexusError("Nexus name search is unavailable right now.")
-        return self._cached(f"search:{term.lower()}", 7 * 86400, cached)
-
-    # GraphQL filter syntaxes for "this game" (the schema has changed shape over time)
-    _GAME_FILTERS = [
-        "filter: { gameDomainName: [{ value: $g, op: EQUALS }] }",
-        "filter: { gameDomain: { value: $g, op: EQUALS } }",
-    ]
-
-    def sorted_ids(self, field: str, offset: int, count: int) -> list[int]:
-        """Mod IDs newest-first by createdAt/updatedAt, for paged New / Recently updated lists."""
         def fetch():
-            for filt in self._GAME_FILTERS:
-                q = ("query L($g: String!, $o: Int!) { mods(" + filt + f", sort: [{{ {field}: {{ direction: DESC }} }}]"
-                     + f", count: {count}, offset: $o) {{ nodes {{ modId }} }} }}")
-                try:
-                    r = self.session.post(GRAPHQL, json={"query": q, "variables": {"g": GAME, "o": offset}}, timeout=20)
-                    body = r.json()
-                except (requests.RequestException, ValueError):
-                    continue
-                nodes = ((body.get("data") or {}).get("mods") or {}).get("nodes")
-                if nodes is not None and not body.get("errors"):
-                    return [n["modId"] for n in nodes if n.get("modId")]
-            raise NexusError("Paged listing unavailable.")
-        return self._cached(f"sorted:{field}:{offset}:{count}", 600, fetch)
+            data = self._gql(_Q_SEARCH % fields, {"g": GAME, "t": f"*{term}*", "n": count})
+            nodes = ((data.get("mods") or {}).get("nodes")) or []
+            if cards:
+                return [_gql_card(n) for n in nodes if n.get("modId")]
+            return [{"mod_id": n.get("modId"), "name": n.get("name"), "version": n.get("version"),
+                     "contains_adult_content": bool(n.get("adultContent"))} for n in nodes if n.get("modId")]
+        rows = self._cached(f"search:{'c' if cards else 'n'}:{count}:{term.lower()}", self.SEARCH_TTL, fetch)
+        if not self.include_adult:
+            rows = [r for r in rows if not r.get("contains_adult_content")]
+        return rows
 
-    # Fields for Browse cards straight from GraphQL (no v1 quota). If the server rejects
-    # them, the plain query is used and card details come from the v1 mod endpoint.
-    _CARD_FIELDS = "modId name createdAt endorsements summary pictureUrl author version updatedAt adultContent status"
+    LIST_TTL = 900
 
-    def trending(self, days: int = 7, pages: int = 8, page_size: int = 100) -> list[dict]:
-        """Nexus's own definition of trending: mods *published* in the last ``days`` days,
-        ranked by endorsements. Built from the newest-first listing, then ranked locally.
-        Each item: {mod_id, endorsements, created, card|None}. Cached for 30 minutes."""
+    def listing(self, field: str, offset: int, count: int) -> list[dict]:
+        """Browse cards newest-first by createdAt/updatedAt (one GraphQL request per page)."""
+        if field not in ("createdAt", "updatedAt"):
+            raise NexusError("Unknown list.")
+
+        def fetch():
+            data = self._gql(_Q_LIST % field, {"g": GAME, "o": offset, "n": count})
+            return [_gql_card(n) for n in ((data.get("mods") or {}).get("nodes") or []) if n.get("modId")]
+        return self._cached(f"list:{field}:{offset}:{count}", self.LIST_TTL, fetch)
+
+    TRENDING_TTL = 3 * 3600
+    TRENDING_PAGES = 3
+
+    def trending(self, days: int = 7, page_size: int = 100) -> list[dict]:
+        """Mods *published* in the last ``days`` days, ranked by endorsements. Built from the
+        newest-first listing (at most TRENDING_PAGES requests), cached for 3 hours.
+        Each item: {mod_id, endorsements, created, card}."""
         def fetch():
             since = time.time() - days * 86400
-            for fields in (self._CARD_FIELDS, "modId name createdAt endorsements"):
-                for filt in self._GAME_FILTERS:
-                    out, ok = {}, True
-                    for page in range(pages):
-                        q = ("query T($g: String!, $o: Int!) { mods(" + filt +
-                             ", sort: [{ createdAt: { direction: DESC } }]" +
-                             f", count: {page_size}, offset: $o) {{ nodes {{ {fields} }} }} }}")
-                        try:
-                            r = self.session.post(GRAPHQL, json={"query": q, "variables": {"g": GAME, "o": page * page_size}},
-                                                  timeout=25)
-                            body = r.json()
-                        except (requests.RequestException, ValueError):
-                            ok = False
-                            break
-                        nodes = ((body.get("data") or {}).get("mods") or {}).get("nodes")
-                        if body.get("errors") or nodes is None:
-                            ok = False
-                            break
-                        oldest = None
-                        for n in nodes:
-                            created = to_timestamp(n.get("createdAt"))
-                            if created is None:
-                                continue
-                            oldest = created if oldest is None else min(oldest, created)
-                            if created >= since and n.get("modId"):
-                                out[n["modId"]] = {"mod_id": n["modId"], "endorsements": n.get("endorsements") or 0,
-                                                   "created": created,
-                                                   "card": _gql_card(n) if "summary" in fields else None}
-                        if not nodes or oldest is None or oldest < since:
-                            break
-                    if ok:
-                        return sorted(out.values(), key=lambda x: (-x["endorsements"], -x["created"]))
-            raise NexusError("Trending list unavailable.")
-        return self._cached(f"trending:{days}", 1800, fetch)
-
-    def legacy_search(self, term: str) -> list[dict]:
-        """The website's search endpoint; fallback when GraphQL search is unavailable."""
-        def fetch():
-            try:
-                r = requests.get(LEGACY_SEARCH, params={"terms": term, "game_id": GAME_NUMERIC_ID, "include_adult": int(bool(self.include_adult)),
-                                                        "blocked_tags": "", "blocked_authors": ""},
-                                 headers=APP_HEADERS, timeout=20)
-                data = r.json()
-            except (requests.RequestException, ValueError):
-                return []
-            return [{"mod_id": int(x["mod_id"]), "name": x.get("name", ""), "version": None}
-                    for x in data.get("results", []) if x.get("mod_id")]
-        return self._cached(f"lsearch:{int(bool(self.include_adult))}:{term.lower()}", 7 * 86400, fetch)
-
-    def any_search(self, term: str) -> list[dict]:
-        res = []
-        try:
-            res = self.search(term, count=20)
-        except NexusError:
-            pass
-        if not res:
-            res = self.legacy_search(term)
-        seen, out = set(), []
-        for r in res:
-            if r["mod_id"] not in seen:
-                seen.add(r["mod_id"])
-                out.append(r)
-        return out
+            out = {}
+            for page in range(self.TRENDING_PAGES):
+                data = self._gql(_Q_LIST % "createdAt", {"g": GAME, "o": page * page_size, "n": page_size})
+                nodes = (data.get("mods") or {}).get("nodes") or []
+                oldest = None
+                for n in nodes:
+                    created = to_timestamp(n.get("createdAt"))
+                    if created is None:
+                        continue
+                    oldest = created if oldest is None else min(oldest, created)
+                    if created >= since and n.get("modId"):
+                        out[n["modId"]] = {"mod_id": n["modId"], "endorsements": n.get("endorsements") or 0,
+                                           "created": created, "card": _gql_card(n)}
+                if len(nodes) < page_size or oldest is None or oldest < since:
+                    break
+            return sorted(out.values(), key=lambda x: (-x["endorsements"], -x["created"]))
+        return self._cached(f"trending:{days}", self.TRENDING_TTL, fetch)
 
     def content_preview(self, url: str) -> list[tuple[str, int | None]]:
         """File list of an uploaded archive from Nexus's content preview (CDN, no API quota)."""
@@ -401,7 +403,8 @@ class NexusClient:
             return out
         return [tuple(x) for x in self._cached(f"preview:{url}", 90 * 86400, fetch)]
 
-    def estimate_installed(self, mod_id: int, installed_mtime: float) -> dict | None:
+    def estimate_installed(self, mod_id: int, installed_mtime: float, ttl: int = 3600,
+                           since: float | None = None) -> dict | None:
         """Guess which file version is installed from file timestamps.
 
         Archives keep their files' modification times, so installed files are
@@ -410,7 +413,7 @@ class NexusClient:
         """
         if not installed_mtime:
             return None
-        files = [f for f in (self.files(mod_id) or {}).get("files", [])
+        files = [f for f in (self.files(mod_id, ttl=ttl, since=since) or {}).get("files", [])
                  if f.get("category_name") in ("MAIN", "UPDATE", "OLD_VERSION") and f.get("uploaded_timestamp")]
         if not files:
             return None
@@ -421,12 +424,6 @@ class NexusClient:
         if pick and installed_mtime - pick["uploaded_timestamp"] > 400 * 86400:
             return None
         return pick
-
-    def feed(self, kind: str) -> list[dict]:
-        """trending | latest_added | latest_updated (10 mods each, with pictures and summaries)."""
-        if kind not in ("trending", "latest_added", "latest_updated"):
-            raise NexusError("Unknown list.")
-        return self._cached(f"feed:{kind}", 600, lambda: self._req("GET", f"/games/{GAME}/mods/{kind}.json") or [])
 
     def latest_main_file(self, mod_id: int) -> dict | None:
         data = self.files(mod_id) or {}

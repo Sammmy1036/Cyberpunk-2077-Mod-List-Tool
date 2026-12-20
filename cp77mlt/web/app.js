@@ -123,7 +123,10 @@ function modal(html, wire, cls = "") {
   back.innerHTML = `<div class="modal ${cls}" role="dialog" aria-modal="true">${html}</div>`;
   back.hidden = false;
   const close = () => { back.hidden = true; back.innerHTML = ""; };
-  back.onclick = (e) => { if (e.target === back) close(); };
+  // close on a click on the backdrop, but not when a text selection drag ends there
+  let downOnBack = false;
+  back.onmousedown = (e) => { downOnBack = e.target === back; };
+  back.onclick = (e) => { if (e.target === back && downOnBack) close(); };
   $$("[data-close]", back).forEach((b) => (b.onclick = close));
   wire && wire(back, close);
   const f = $("input, .btn.primary", back); f && f.focus();
@@ -337,6 +340,7 @@ async function poll() {
   const lf = $("#navLogFlag");
   lf.textContent = st.log_errors ? st.log_errors : "";
   lf.className = st.log_errors ? "bad" : "";
+  if (st.log_sig !== undefined) syncLogs(st);
   const nf = $("#navNexusFlag");
   nf.textContent = sm && sm.updates ? sm.updates : "";
   nf.className = sm && sm.updates ? "info" : "";
@@ -582,7 +586,7 @@ function wireCommon(el) {
 }
 
 /* updates panel (top of overview) */
-let updTaskId = null, autoChecked = false;
+let updTaskId = null;
 const ago = (ts) => { if (!ts) return ""; const m = Math.round((Date.now() / 1000 - ts) / 60);
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
 async function renderUpdatesPanel() {
@@ -619,16 +623,14 @@ async function renderUpdatesPanel() {
     const key = b.dataset.upd;
     await doUpdate(key, () => renderUpdatesPanel());
   }));
-  // first visit this session: check automatically if results are old, only if the user turned that on
-  if (S.boot.settings.nexus_check_on_start && !checking && !autoChecked && (!u.checked || Date.now() / 1000 - u.checked > 6 * 3600)) { autoChecked = true; runUpdateCheck(); }
 }
+// Update checks only ever run when the user clicks Check for updates / Check now.
 async function runUpdateCheck() {
-  autoChecked = true;
   const r = await call("nexus_check_updates");
   if (!r || r.ok === false) { result(r); return; }
   updTaskId = r.task;
   startTask(r, async (res) => {
-    toast(`Checked ${res.checked}: ${plural(res.updates, "update")} available.`, "ok", 5000);
+    toast(`Checked ${res.checked}: ${plural(res.updates, "update")} available.${res.deferred ? `<br>${res.deferred} more will be checked next time you click Check for updates (keeps Nexus requests low).` : ""}`, "ok", res.deferred ? 9000 : 5000);
     await refreshMods(true); poll();
     if (S.page === "overview") renderUpdatesPanel(); else if (S.page === "nexus") RENDER.nexus($("#page"));
   }, S.page === "overview");
@@ -663,10 +665,10 @@ async function runIdentify(keys = null) {
     toast(`<b>Linked ${res.identified} of ${res.checked} mods</b>${bits.length ? `<br>${bits.join(", ")}` : ""}
       ${res.suggested ? `<br>${plural(res.suggested, "possible match")} to review on the Nexus page.` : ""}
       ${res.unlinked ? `<br>${res.unlinked} left to link by hand in the link queue.` : ""}
+      ${res.deferred ? `<br>${res.deferred} not searched yet. Click Find on Nexus again to continue.` : ""}
       ${!res.logged_in ? "<br>Connect Nexus Mods to also search by name." : ""}${res.search_error ? `<br>Name search: ${esc(res.search_error)}` : ""}`, "ok", 12000);
     await refreshMods(true);
     if (S.page === "overview") renderUpdatesPanel(); else if (S.page === "mods") renderModsTable(); else if (S.page === "nexus") RENDER.nexus($("#page"));
-    if (res.identified && S.boot.nexus.user) runUpdateCheck();
   });
 }
 
@@ -681,9 +683,7 @@ function mountLinkSearch(host, key, initial, onLinked) {
   const link = async (id, name) => {
     const r2 = await call("nexus_link", key, String(id));
     if (result(r2, `Linked to ${name || "#" + id}.`)) {
-      await refreshMods(); onLinked && onLinked(); poll();
-      const chk = await call("nexus_check_updates", [key]);   // newly linked: see if it's out of date
-      if (chk.ok) startTask(chk, async () => { await refreshMods(); if (S.page === "mods") renderModsTable(); }, true);
+      await refreshMods(); onLinked && onLinked(); poll();   // no automatic update check: the user clicks Check for update
     }
   };
   const run = async () => {
@@ -1029,7 +1029,7 @@ function openDrawer(key) {
   if ($("#dUnlink")) $("#dUnlink").onclick = async () => { if (result(await call("nexus_unlink", key), "Link removed.")) refresh(); };
   if ($("#dLinkBtn")) $("#dLinkBtn").onclick = async () => {
     const r = await call("nexus_link", key, $("#dLink").value);
-    if (result(r, "Linked to Nexus.")) { refresh(); const chk = await call("nexus_check_updates", [key]); if (chk.ok) startTask(chk, refresh, true); }
+    if (result(r, "Linked to Nexus.")) refresh();
   };
   if ($("#dLink")) $("#dLink").onkeydown = (e) => { if (e.key === "Enter") $("#dLinkBtn").click(); };
   if ($("#dSearch")) {
@@ -1040,7 +1040,7 @@ function openDrawer(key) {
   if ($("#dIdent")) $("#dIdent").onclick = () => runIdentify([key]);
   if ($("#dGhBtn")) $("#dGhBtn").onclick = async () => {
     const r = await call("github_link", key, $("#dGh").value);
-    if (result(r, `Linked to ${r.repo} on GitHub.`)) { await refresh(); const chk = await call("nexus_check_updates", [key]); if (chk.ok) startTask(chk, refresh, true); }
+    if (result(r, `Linked to ${r.repo} on GitHub.`)) await refresh();
   };
   if ($("#dGhUnlink")) $("#dGhUnlink").onclick = async () => { if (result(await call("github_unlink", key), "GitHub link removed.")) refresh(); };
   if (m.nexus_id || m.github) loadHero(key);
@@ -1101,9 +1101,16 @@ RENDER.core = async (el) => {
 };
 
 /* ------------------------------------------------------------------ LOGS */
-RENDER.logs = async (el) => {
+RENDER.logs = async (el, opts = {}) => {
+  // opts.refresh: a log changed while this page is open. Keep the selected log and scroll
+  // position; if you were at the bottom of the log, stay there so new lines come into view.
+  const oldPre = opts.refresh ? $("#lvText") : null;
+  const keep = oldPre ? { top: oldPre.scrollTop, bottom: oldPre.scrollTop + oldPre.clientHeight >= oldPre.scrollHeight - 40,
+                          list: $(".loglist")?.scrollTop || 0 } : null;
   const r = await call("get_logs");
   if (!result(r)) return;
+  if (S.page !== "logs") return;
+  S.logsPageCounts = Object.fromEntries(r.logs.map((l) => [l.name, [l.errors, l.warnings]]));
   el.classList.add("fill");
   if (!r.logs.length) { el.innerHTML = `<div class="panel"><div class="empty"><b>No logs yet</b>Logs appear after you launch the game with the frameworks installed.</div></div>`; return; }
   if (!S.logSel || !r.logs.some((l) => l.name === S.logSel)) S.logSel = (r.logs.find((l) => l.errors) || r.logs[0]).name;
@@ -1112,11 +1119,11 @@ RENDER.logs = async (el) => {
       <small>${l.errors ? `<span class="e">${plural(l.errors, "error")}</span> ` : ""}${l.warnings ? `<span class="w">${plural(l.warnings, "warning")}</span>` : ""}${!l.errors && !l.warnings ? "Clean" : ""}</small></button>`).join("")}</div>
     <div class="viewer"><div class="vt"><b id="lvName"></b><span class="grow" style="flex:1"></span>
       <label class="check"><input type="checkbox" id="errOnly" ${S.errorsOnly ? "checked" : ""}>Only errors and warnings</label>
-      <button class="btn small" id="lvCopy">Copy</button><button class="btn small" id="lvOpen">Open in editor</button></div><pre id="lvText"></pre></div></div>`;
+      <button class="btn small" id="lvCopy">Copy</button><button class="btn small" id="lvOpen">Open in editor</button></div><pre id="lvText" class="selectable"></pre></div></div>`;
   $$(".loglist button", el).forEach((b) => (b.onclick = () => { S.logSel = b.dataset.n; RENDER.logs(el); }));
   $("#errOnly").onchange = (e) => { S.errorsOnly = e.target.checked; showLog(); };
   let current = null;
-  async function showLog() {
+  async function showLog(restore) {
     current = current || await call("read_log", S.logSel);
     if (!result(current)) return;
     $("#lvName").textContent = current.name;
@@ -1124,6 +1131,7 @@ RENDER.logs = async (el) => {
     const pre = $("#lvText");
     pre.innerHTML = lines.length ? lines.map((l) => `<div class="${l.k || ""}">${esc(l.t) || " "}${l.m ? `<button class="lmod" data-k="${esc(l.m)}" title="Show this mod">${esc(l.mn)}</button>` : ""}</div>`).join("") : `<div class="muted">No errors or warnings in this log.</div>`;
     $$(".lmod", pre).forEach((b) => (b.onclick = () => (drawerShows(b.dataset.k) ? closeDrawer() : openDrawer(b.dataset.k))));
+    if (restore) { pre.scrollTop = restore.bottom ? pre.scrollHeight : restore.top; return; }
     const first = $("div.error", pre); if (first && !S.errorsOnly) first.scrollIntoView({ block: "center" });
   }
   $("#lvOpen").onclick = () => current && call("open_path", current.path);
@@ -1133,9 +1141,46 @@ RENDER.logs = async (el) => {
     navigator.clipboard.writeText(lines.map((l) => l.t).join("\n"))
       .then(() => toast(S.errorsOnly ? `Copied ${plural(lines.length, "error/warning line")}.` : "Log copied.", "ok", 2500));
   };
-  showLog();
-  renderCulprits();
+  if (keep) { const ll = $(".loglist", el); if (ll) ll.scrollTop = keep.list; }
+  await showLog(keep);
+  renderCulprits(true);
 };
+
+/* Keep the Logs page and "Mods named in errors" in step with the log files. Checked on every
+   poll and compared with what's actually on screen, so a missed change or a failed refresh is
+   caught up on the next poll instead of leaving the page stale. */
+let logSyncBusy = false;
+function logsPageStale(counts) {
+  if (S.page !== "logs" || !S.logsPageCounts) return false;
+  return Object.entries(counts).some(([n, c]) => JSON.stringify(S.logsPageCounts[n] || [0, 0]) !== JSON.stringify(c));
+}
+async function syncLogs(st) {
+  if (logSyncBusy) return;
+  const counts = st.log_counts || {};
+  const key = `${st.log_sig}|${JSON.stringify(counts)}`;
+  if (S.logsSeen === undefined) { S.logsSeen = key; S.logCounts = counts; return; }   // first poll: baseline
+  if (key === S.logsSeen && !logsPageStale(counts)) return;
+  logSyncBusy = true;
+  try {
+    await logsChanged(S.logCounts || {}, counts);
+    S.logsSeen = key; S.logCounts = counts;
+  } catch (e) {
+    console.error("log refresh failed, retrying on the next poll", e);
+  } finally { logSyncBusy = false; }
+}
+
+/* logs changed on disk (the game is still writing them): refresh everything that shows errors */
+async function logsChanged(prev, now) {
+  const added = Object.entries(now).filter(([n, [e]]) => e > ((prev[n] || [0])[0]));
+  await loadCulprits();                       // "Mods named in errors", Fix buttons, mod side pane
+  if (S.page === "logs") await RENDER.logs($("#page"), { refresh: true });
+  if (added.length) {
+    const n = added.reduce((a, [name, [e]]) => a + e - ((prev[name] || [0])[0]), 0);
+    const where = added.map(([name]) => name).join(", ");
+    const t = toast(`<b>${plural(n, "new error")}</b> in ${esc(where)}.${S.page === "logs" ? "" : " Click to review."}`, "bad", 8000);
+    if (S.page !== "logs") { t.style.cursor = "pointer"; t.onclick = () => { t.remove(); showLogs(added[0][0], true); }; }
+  }
+}
 
 /* mods named in log errors */
 async function loadCulprits() {
@@ -1191,11 +1236,13 @@ function openFix(key) {
   modal(`<h3>Fix ${esc(c.name)}</h3>
     <p class="muted">${plural(c.errors, "error")} in ${esc(c.logs.join(", "))}${c.version ? ` · installed ${esc(c.version)}` : ""}.</p>
     ${c.changed_since ? `<div class="note">This mod changed after the log was written. Launch the game again first to see if it's already fixed.</div>` : ""}
-    <div class="fix-err"><div class="files" style="max-height:150px;white-space:pre-wrap;word-break:break-word">${esc(c.lines.slice(0, 6).join("\n"))}</div>
-      <button class="btn small" id="fxCopy" title="Copy every error line for this mod">Copy errors</button></div>
+    <div class="fix-err-h"><span class="muted small">${c.lines.length < c.errors ? `First ${c.lines.length} of ${c.errors} error lines` : plural(c.lines.length, "error line")} · select text and press Ctrl+C, or right-click to copy</span>
+      <button class="btn small" id="fxCopy" title="Copy every error line for this mod">Copy all errors</button></div>
+    <div class="fix-lines selectable" data-all="${esc(c.lines.join("\n"))}">${c.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>
     <div class="fix-opts"><div>${upd}</div><div>${dis}</div><div>${bug}</div></div>
     <div class="btn-row"><button class="btn" data-close>Close</button></div>`, (m, close) => {
     wireCommon(m);
+    const fl = $(".fix-lines", m); requestAnimationFrame(() => { fl.scrollLeft = 0; });
     $("#fxCopy", m).onclick = () => navigator.clipboard.writeText(c.lines.join("\n"))
       .then(() => toast(`Copied ${plural(c.lines.length, "error line")}.`, "ok", 2500));
     if ($("#fxUpd", m)) $("#fxUpd", m).onclick = () => { close(); doUpdate(key, async () => { await loadCulprits(); if (drawerShows(key)) openDrawer(key); }); };
@@ -1212,7 +1259,7 @@ function openFix(key) {
       const open = () => call("open_url", bugUrl);
       navigator.clipboard.writeText(bugReportText(c)).then(() => { toast("Error details copied. Paste them into the bug report.", "ok", 6000); open(); }, open);
     };
-  });
+  }, "fix-modal");
 }
 
 /* ------------------------------------------------------------------ NEXUS */
@@ -1224,26 +1271,23 @@ RENDER.nexus = async (el) => {
   if (!u) {
     el.innerHTML = `<div class="nxh-slot">${nexusHealthBanner()}</div><div class="grid cols-2"><div class="panel"><h2>Connect your Nexus Mods account</h2>
       ${st.error ? `<div class="note warn">${esc(st.error)}</div>` : ""}
-      ${S.boot.nexus.oauth ? `<p class="muted" style="max-width:62ch">Sign in on nexusmods.com in your browser and approve access for this app. Your sign-in is encrypted with your Windows account and only used to talk to Nexus.</p>
+      ${S.boot.nexus.oauth ? `<p class="muted" style="max-width:62ch">Sign in on nexusmods.com in your browser and approve access for this app. Your sign-in is encrypted with your Windows account and only used to talk to Nexus. If Windows can't encrypt it, it isn't saved and you sign in again next time.</p>
       <p><button class="btn primary" id="oauthGo">Log in with Nexus Mods</button></p></div>`
-      : `<p class="muted" style="max-width:62ch"><b>Testing build.</b> Paste your <b>Personal API Key</b> from your Nexus API keys page. It's encrypted with your Windows account and only used to talk to Nexus. Release builds use "Log in with Nexus Mods" instead.</p>
-      <div class="inline-form"><input type="password" id="apikey" placeholder="Personal API key" aria-label="Nexus API key" autocomplete="off"><button class="btn primary" id="keyGo">Connect</button></div>
-      <p><button class="link" id="keyPage">Open my Nexus API keys page</button></p></div>`}
+      : `<p class="muted" style="max-width:62ch">This build has no Nexus Mods app ID, so Nexus sign-in isn't available.</p></div>`}
       <div class="panel hatch"><h2>What connecting gives you</h2><ul class="alerts">
         <li><span class="dot"></span><span><b>Identify manual installs.</b> Mods you dropped into the game folder are matched to their Nexus pages by file hash.</span></li>
         <li><span class="dot"></span><span><b>Update checks.</b> See which mods and frameworks have newer versions.</span></li>
         <li><span class="dot"></span><span><b>Tracking.</b> Track everything you have installed so Nexus notifies you about updates.</span></li>
         <li><span class="dot"></span><span><b>One-click updates</b> for manual installs with Nexus Premium. Free accounts go to the Files tab.</span></li></ul></div></div>`;
     wireNexusLinks(el);
-    if ($("#oauthGo")) $("#oauthGo").onclick = async () => startTask(await call("nexus_oauth_login"), (res) => { S.boot.nexus.user = res.user; renderUserChip(); RENDER.nexus(el); });
-    if ($("#keyGo")) {
-      $("#keyPage").onclick = () => call("open_url", S.boot.nexus.api_key_page);
-      $("#keyGo").onclick = async () => {
-        const r = await call("nexus_login_key", $("#apikey").value);
-        if (result(r, `Connected as ${r.user?.name}.`)) { S.boot.nexus.user = r.user; renderUserChip(); RENDER.nexus(el); }
-      };
-      $("#apikey").onkeydown = (e) => { if (e.key === "Enter") $("#keyGo").click(); };
-    }
+    if ($("#oauthGo")) $("#oauthGo").onclick = async () => {
+      const r = await call("nexus_oauth_login");
+      if (!r || r.ok === false) { result(r); return; }
+      startTask(r, (res) => {
+        S.boot.nexus.user = res.user; renderUserChip(); RENDER.nexus(el);
+        if (res.session_only) toast("Signed in for this session only: Windows couldn't encrypt your sign-in, so it wasn't saved.", "", 9000);
+      });
+    };
     return;
   }
   await refreshMods();
@@ -1254,7 +1298,9 @@ RENDER.nexus = async (el) => {
     <div class="panel"><div class="user">${u.avatar ? `<img src="${esc(u.avatar)}" alt="">` : ""}<div><b>${esc(u.name)}</b>
       ${u.is_premium ? `<span class="pill">Premium</span>` : `<span class="muted">Free account</span>`}</div>
       <button class="btn small" id="logout" style="margin-left:auto">Disconnect</button></div>
-      ${st.rate?.daily != null ? `<p class="muted" style="margin:12px 0 0">API requests left today: ${st.rate.daily}</p>` : ""}</div>
+      ${st.rate?.daily != null ? `<p class="muted" style="margin:12px 0 0">API requests left today: ${st.rate.daily}</p>` : ""}
+      ${st.rate_limited_until ? `<div class="note warn" style="margin-top:12px">Nexus rate limit reached. Nexus requests are paused until ${new Date(st.rate_limited_until * 1000).toLocaleTimeString()}.</div>` : ""}
+      ${st.session_only ? `<p class="muted" style="margin:12px 0 0">Signed in for this session only (Windows couldn't encrypt the sign-in, so it wasn't saved).</p>` : ""}</div>
     <div class="panel"><h2>Sync</h2><div class="btn-row">
       <button class="btn primary" id="chk">Check for updates</button>
       <button class="btn" id="ident" ${unlinked ? "" : "disabled"}>Find ${plural(unlinked, "unlinked mod")} on Nexus</button>
@@ -1517,9 +1563,6 @@ RENDER.settings = async (el) => {
     <div class="panel" style="margin-top:18px"><h2>Linking mods to Nexus</h2>
       <div class="field"><label>Link queue</label><div>
         <label class="check"><input type="checkbox" data-opt="queue_include_disabled" ${s.queue_include_disabled ? "checked" : ""}>Show disabled mods in the link queue</label></div></div>
-      <div class="field"><label>Update checks</label><div class="stack">
-        <label class="check"><input type="checkbox" data-opt="nexus_check_on_start" ${s.nexus_check_on_start ? "checked" : ""}>Check Nexus for updates when the tool starts</label>
-        <span class="muted">Only when the last check is more than 6 hours old. Otherwise use Check now.</span></div></div>
       <div class="field"><label>Search</label><div>
         <label class="check"><input type="checkbox" data-opt="nexus_include_adult" ${s.nexus_include_adult ? "checked" : ""}>Include adult mods in Nexus search results</label></div></div>
       <div class="field"><label>Mod file grouping</label><div class="stack">
@@ -1595,9 +1638,76 @@ async function start() {
   if (S.boot.game.valid) loadCulprits();   // lets the mod side pane offer Fix on any page
   $("#splash").classList.add("done");
   setTimeout(() => $("#splash")?.remove(), 400);
-  poll();
-  setInterval(poll, 5000);
+  // Every 5 s normally; every 2 s while the game is running, so new log errors show up quickly.
+  // Each poll only re-reads a log whose size or timestamp changed.
+  const tick = async () => {
+    try { await poll(); } catch (e) { console.error(e); }
+    setTimeout(tick, S.status?.running?.game ? 2000 : 5000);
+  };
+  tick();
   setInterval(pollRunning, 1500);
 }
 if (typeof window.pywebview?.api?.bootstrap === "function") start();
 else window.addEventListener("pywebviewready", start, { once: true });
+
+
+/* ------------------------------------------------------------------ copying text
+   pywebview turns off text selection and the browser's right-click menu for the whole app.
+   Areas marked .selectable (log viewer, error lines in Fix) allow selecting again; this gives
+   them Ctrl+C and a small right-click menu. */
+function selectionIn(area) {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return "";
+  return area.contains(sel.getRangeAt(0).commonAncestorContainer) ? sel.toString() : "";
+}
+function copyText(text, what) {
+  if (!text) return;
+  navigator.clipboard.writeText(text).then(() => toast(`Copied ${what}.`, "ok", 2000),
+    () => toast("Couldn't copy to the clipboard.", "bad", 4000));
+}
+function closeCtxMenu() { $("#ctxMenu")?.remove(); }
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "c") return;
+  const area = document.activeElement?.closest?.(".selectable") ||
+    [...document.querySelectorAll(".selectable")].find((a) => selectionIn(a));
+  const text = area && selectionIn(area);
+  if (text) { e.preventDefault(); copyText(text, "selection"); }
+});
+document.addEventListener("contextmenu", (e) => {
+  closeCtxMenu();
+  const area = e.target.closest?.(".selectable");
+  if (!area) return;
+  e.preventDefault();
+  const line = e.target.closest(".selectable > div");
+  const sel = selectionIn(area);
+  const lineText = line ? line.childNodes[0]?.textContent ?? line.textContent : "";
+  const all = area.dataset.all ?? [...area.children].map((d) => d.childNodes[0]?.textContent ?? d.textContent).join("\n");
+  const items = [
+    ["Copy", sel, "selection", !sel],
+    ["Copy this line", lineText, "line", !lineText],
+    [area.dataset.all ? "Copy all errors" : "Copy all shown lines", all, area.dataset.all ? "all errors" : "all shown lines", !all],
+    ["Select this line", null, "select-line", !line],
+  ];
+  const menu = document.createElement("div");
+  menu.id = "ctxMenu";
+  menu.className = "ctx-menu";
+  menu.innerHTML = items.map(([label, , , off], i) => `<button data-i="${i}" ${off ? "disabled" : ""}>${esc(label)}</button>`).join("");
+  document.body.append(menu);
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  menu.style.left = `${Math.min(e.clientX, innerWidth - w - 6)}px`;
+  menu.style.top = `${Math.min(e.clientY, innerHeight - h - 6)}px`;
+  $$("button", menu).forEach((b) => (b.onclick = (ev) => {
+    ev.stopPropagation();
+    const [, text, what] = items[+b.dataset.i];
+    closeCtxMenu();
+    if (what === "select-line") {
+      const r = document.createRange(); r.selectNodeContents(line.childNodes[0] || line);
+      const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    } else copyText(text, what);
+  }));
+});
+["mousedown", "scroll", "blur", "resize"].forEach((ev) => window.addEventListener(ev, (e) => {
+  if (ev === "mousedown" && e.target.closest?.("#ctxMenu")) return;
+  closeCtxMenu();
+}, true));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeCtxMenu(); });

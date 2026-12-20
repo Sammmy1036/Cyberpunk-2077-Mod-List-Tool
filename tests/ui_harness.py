@@ -97,11 +97,16 @@ api = Api(cfg)
 
 class FakeNexus:
     rate = {"daily": 19874, "hourly": 499}
+    include_adult = False
+    requests_made = 0
+
+    def has_cached(self, key):
+        return False
 
     def validate(self):
         return {"name": "Sammmy1036", "user_id": 1, "is_premium": True, "avatar": ""}
 
-    def mod(self, mid, ttl=0):
+    def mod(self, mid, ttl=0, since=None):
         import time; time.sleep(0.25)  # simulate network so progress is visible
         if mid in (3100, 6060):
             return {"mod_id": mid, "name": {3100: "Kiroshi Opticals Retexture 4K", 6060: "Immersive Rippers"}[mid],
@@ -128,9 +133,10 @@ class FakeNexus:
            {"mod_id": 2987, "name": "Virtual Atelier"}, {"mod_id": 790, "name": "Appearance Menu Mod"}, {"mod_id": 6060, "name": "Immersive Rippers"}]
     _tracked = {790}
 
-    def sorted_ids(self, field, offset, count):
-        ids = [3100, 790, 2987, 6060, 901, 555, 4400, 3101, 902, 777, 12345, 5000, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-        return ids[offset:offset + count]
+    def listing(self, field, offset, count):
+        base = self.feed("latest")
+        extra = [{**base[i % len(base)], "mod_id": 7000 + i, "name": f"{base[i % len(base)]['name']} {i}"} for i in range(20)]
+        return (base + extra)[offset:offset + count]
 
     def feed(self, kind):
         base = [(3100, "Kiroshi Opticals Retexture 4K", "Sharper, cleaner optics overlay textures."),
@@ -145,9 +151,6 @@ class FakeNexus:
         return [{"mod_id": c["mod_id"], "endorsements": c["endorsement_count"], "created": 0, "card": c}
                 for c in sorted(self.feed("trending"), key=lambda c: -c["endorsement_count"])]
 
-    def any_search(self, term):
-        return self.search(term)
-
     def content_preview(self, url):
         mid = int(url.rsplit("/", 1)[-1])
         return {3100: [("archive/pc/mod/#Kiroshi_Opticals_Retexture.archive", 900000),
@@ -160,16 +163,18 @@ class FakeNexus:
     def untrack(self, mid):
         self._tracked.discard(mid)
 
-    def search(self, term, count=10):
+    def search(self, term, count=10, cards=False):
+        if cards:
+            return [c for c in self.feed("trending") if term.lower() in c["name"].lower()]
         return {"Alleyway Crowd": [{"mod_id": 901, "name": "Alleyway Crowds Expanded", "version": "1.0"},
                                    {"mod_id": 902, "name": "Crowd Density", "version": "2.0"}],
                 "Better Loot Markers": [{"mod_id": 555, "name": "Better Loot Markers", "version": "3.1"}]}.get(term, [])
 
-    def files(self, mid, ttl=0):
+    def files(self, mid, ttl=0, since=None):
         return {"files": [{"file_id": mid * 10, "category_name": "MAIN", "version": "4.2", "uploaded_timestamp": 1,
                            "content_preview_link": f"https://file-metadata.nexusmods.com/x/{mid}"}]}
 
-    def estimate_installed(self, mid, mtime):
+    def estimate_installed(self, mid, mtime, ttl=0, since=None):
         return None
 
 
@@ -320,6 +325,19 @@ with sync_playwright() as p:
     pg.screenshot(path=f"{OUT}/5_core.png")
     pg.click("button.nav[data-page=logs]"); pg.wait_for_timeout(600)
     pg.screenshot(path=f"{OUT}/6_logs.png")
+    # Fix window: wide, one error per line, selectable, right-click menu
+    pg.set_viewport_size({"width": 1400, "height": 960})
+    pg.locator("#culprits [data-fix]").first.click(); pg.wait_for_timeout(400)
+    pg.screenshot(path=f"{OUT}/6b_fix.png")
+    first = pg.locator(".fix-lines > div").first
+    first.click(click_count=3); pg.wait_for_timeout(100)
+    sel = pg.evaluate("window.getSelection().toString()")
+    assert "NightCityLUT.archive.xl" in sel, sel
+    first.click(button="right"); pg.wait_for_timeout(200)
+    pg.screenshot(path=f"{OUT}/6c_fix_ctxmenu.png")
+    assert pg.locator("#ctxMenu button").count() == 4
+    pg.keyboard.press("Escape"); pg.keyboard.press("Escape"); pg.wait_for_timeout(200)
+    pg.set_viewport_size({"width": 1320, "height": 840})
     # linked mod side panel with Nexus preview (from overview)
     pg.click("button.nav[data-page=mods]"); pg.wait_for_timeout(600)
     pg.locator("tr.row", has_text="Kiroshi").click(); pg.wait_for_timeout(900)

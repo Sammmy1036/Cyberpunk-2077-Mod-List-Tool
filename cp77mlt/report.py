@@ -57,8 +57,9 @@ def generate(path: str, *, game_dir: str, game_version: str, phantom_liberty: bo
                         w(f"  {_mod_line(by_key[c['key']])}  ({c['errors']} error{'s' if c['errors'] != 1 else ''})\n")
                 for name, data in flagged.items():
                     w(f"\n{name} ({len(data['errors'])}):\n{RULE}\n")
-                    for line in data["errors"][:200]:
-                        key = idx.match(line)
+                    hints = data.get("error_hints") or []
+                    for i, line in enumerate(data["errors"][:200]):
+                        key = culprits.match_with_hint(idx, line, hints[i] if i < len(hints) else None)
                         w(line + (f"   <-- {by_key[key].name}" if key in by_key else "") + "\n")
                 w("=" * 100 + "\n")
 

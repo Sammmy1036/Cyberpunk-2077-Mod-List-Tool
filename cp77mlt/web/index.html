@@ -4,7 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cyberpunk 2077 Mod List Tool</title>
-<link rel="stylesheet" href="app.css">
+<script>
+  /* The app keeps a persistent WebView2 cache, so plain "app.js"/"app.css" URLs can keep loading
+     an old copy after an update. The launcher opens index.html?v=<hash of the web files>; the
+     assets are requested with that tag, so any change to them is a new URL. */
+  window.ASSET_V = new URLSearchParams(location.search).get("v") || String(Date.now());
+  document.write('<link rel="stylesheet" href="app.css?v=' + window.ASSET_V + '">');
+</script>
 </head>
 <body>
 <div id="splash" role="status" aria-live="polite">
@@ -95,6 +101,6 @@
 <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <div class="modal-back" id="modal" hidden></div>
 
-<script src="app.js"></script>
+<script>document.write('<script src="app.js?v=' + window.ASSET_V + '"><\/script>');</script>
 </body>
 </html>

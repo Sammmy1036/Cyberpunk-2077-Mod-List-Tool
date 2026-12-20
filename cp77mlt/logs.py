@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 import re
 import threading
@@ -71,18 +72,61 @@ def classify(line: str) -> str | None:
     return None
 
 
+# spdlog logs (ArchiveXL, TweakXL, Codeware, RED4ext): "[timestamp] [thread id] [level] ..."
+_THREAD = re.compile(r"^\s*\[[^\]]*\]\s*\[(\d+)\]")
+
+
+# A line that starts a new unit of work in a thread: issues before it don't carry over.
+_BLOCK_START = re.compile(r"\]\s*(?:\[\w+\]\s*)?(?:Loading|Patching|Merging|Initializing)\b", re.I)
+
+
+class ThreadContext:
+    """Per-thread context for log lines that don't name their mod.
+
+    * ArchiveXL writes some errors right after 'Loading "Foo.xl"...' without naming the mod
+      ('Line #725: Streaming node index ...'): the hint is the same thread's previous line.
+    * Summary warnings ('No patches have been applied ...', 'Some patches have not been applied')
+      come after the errors that caused them, possibly with other mods' 'Applying changes from'
+      lines in between: the hint is the last error/warning in the same block (since the thread's
+      last 'Loading' / 'Patching' line), not the line just above."""
+
+    def __init__(self):
+        self._prev: dict[str, str] = {}
+        self._issue: dict[str, str] = {}
+
+    def feed(self, line: str) -> str | None:
+        """Hint for ``line``, then remember ``line``."""
+        m = _THREAD.match(line)
+        if not m:
+            return None
+        tid, text = m.group(1), line.strip()
+        if _BLOCK_START.search(text):
+            self._issue.pop(tid, None)
+        hint = self._issue.get(tid) or self._prev.get(tid)
+        self._prev[tid] = text
+        if classify(text):
+            self._issue[tid] = text
+        return hint
+
+
 def extract_issues(path: str) -> dict:
-    errors, warnings = [], []
+    """Error and warning lines, each with a context hint (see ThreadContext) or None."""
+    errors, warnings, error_hints, warning_hints = [], [], [], []
     try:
+        ctx = ThreadContext()
         for line in read_text(path).splitlines():
+            hint = ctx.feed(line)
             kind = classify(line)
             if kind == "error":
                 errors.append(line.strip())
+                error_hints.append(hint)
             elif kind == "warning":
                 warnings.append(line.strip())
+                warning_hints.append(hint)
     except OSError as e:
         errors.append(f"Could not read log: {e}")
-    return {"errors": errors, "warnings": warnings}
+        error_hints.append(None)
+    return {"errors": errors, "warnings": warnings, "error_hints": error_hints, "warning_hints": warning_hints}
 
 
 def trim_debug_log(path: str, max_age_hours: float = 24.0, now: float | None = None) -> None:
@@ -119,21 +163,36 @@ def trim_debug_log(path: str, max_age_hours: float = 24.0, now: float | None = N
                 pass
 
 
+def live_stat(path: str) -> os.stat_result:
+    """Size and modified time of a log the game may still be writing.
+
+    On Windows, os.stat() on a path can return the size/time stored in the folder entry, which
+    isn't updated while another process (the game) keeps the file open for writing. fstat() on
+    an open handle asks the file itself, so it sees new lines as soon as they're written."""
+    try:
+        with open(path, "rb") as f:
+            return os.fstat(f.fileno())
+    except OSError:
+        return os.stat(path)
+
+
 class IssueCache:
     """Re-parses a log only when its mtime/size changes, so polling is cheap."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[tuple, dict]] = {}
+        self.signature = ""   # changes whenever any log file is created, grows or is replaced
 
     def issues(self, game_dir: str) -> dict[str, dict]:
-        out = {}
+        out, sigs = {}, []
         for name, path in available(game_dir).items():
             try:
-                st = os.stat(path)
+                st = live_stat(path)   # current even while the game still has the file open
                 sig = (st.st_mtime_ns, st.st_size)
             except OSError:
                 continue
+            sigs.append(f"{name}|{path}|{sig[0]}|{sig[1]}")
             with self._lock:
                 hit = self._cache.get(path)
             if not hit or hit[0] != sig:
@@ -141,4 +200,5 @@ class IssueCache:
                 with self._lock:
                     self._cache[path] = hit
             out[name] = {"path": path, **hit[1]}
+        self.signature = hashlib.sha1("\n".join(sorted(sigs)).encode()).hexdigest()[:16]
         return out

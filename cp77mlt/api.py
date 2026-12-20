@@ -54,6 +54,7 @@ class Api:
         self._nxm_errors: list[str] = []
         self._names_obj = None        # names of Nexus mods this app has looked up (not a full list)
         self._nexus_validated = False
+        self._nexus_session_only = False   # signed in, but secure storage failed: not saved to disk
         self._names_lock = threading.RLock()
         self._gh = github.GitHubClient(os.path.join(app_data_dir(), "github_cache.json"))
         self._tracked: set[int] | None = None
@@ -159,7 +160,7 @@ class Api:
             "game": self.game_info(),
             "managers": self.manager_info(),
             "nexus": {"user": self._nexus_user, "oauth": oauth.configured(),
-                      "key_login": not oauth.configured(), "api_key_page": nexus.API_KEY_PAGE},
+                      "session_only": self._nexus_session_only},
         }
 
     def game_info(self) -> dict:
@@ -206,7 +207,7 @@ class Api:
     def save_settings(self, values: dict) -> dict:
         allowed = {"auto_open_output", "auto_select_all_logs", "include_errors_in_output",
                    "include_disabled_in_output", "manager_mode", "launch_via", "mo2_profile",
-                   "mo2_executable", "nexus_check_on_start", "output_dir", "auto_track", "include_grouped_in_output", "ask_report_path", "queue_include_disabled", "nexus_include_adult",
+                   "mo2_executable", "output_dir", "auto_track", "include_grouped_in_output", "ask_report_path", "queue_include_disabled", "nexus_include_adult",
                    "backup_schedule", "backup_keep", "group_mod_files", "mods_view", "replaced_keep"}
         self._cfg.update({k: v for k, v in values.items() if k in allowed})
         if "replaced_keep" in values:
@@ -431,7 +432,7 @@ class Api:
         for name in logs.LOG_FILES:
             info = issues.get(name)
             if info:
-                st = os.stat(info["path"])
+                st = logs.live_stat(info["path"])
                 out.append({"name": name, "path": info["path"], "file": os.path.basename(info["path"]),
                             "errors": len(info["errors"]), "warnings": len(info["warnings"]),
                             "modified": st.st_mtime, "size": st.st_size})
@@ -449,11 +450,13 @@ class Api:
         idx = self._mod_index()
         names = {m.key: m.name for m in self._mods}
         out = []
+        ctx = logs.ThreadContext()
         for ln in lines:
+            hint = ctx.feed(ln)
             k = logs.classify(ln)
             row = {"t": ln, "k": k}
             if k and idx:
-                key = idx.match(ln)
+                key = culprits.match_with_hint(idx, ln, hint)
                 if key in names:
                     row["m"], row["mn"] = key, names[key]
             out.append(row)
@@ -579,28 +582,41 @@ class Api:
                 "connected": bool(self._nexus), "premium": bool((self._nexus_user or {}).get("is_premium"))}
 
     def _restore_nexus(self) -> None:
-        """Rebuild the client from saved credentials. Makes no requests: the account is checked
-        the first time the user opens the Nexus page or runs a Nexus action."""
+        """Rebuild the client from the saved OAuth sign-in. Makes no requests: the account is
+        checked the first time the user opens the Nexus page or runs a Nexus action."""
         if self._nexus:
             return
-        stored = secure.unprotect(self._cfg.get("nexus_oauth"))
+        raw = self._cfg.get("nexus_oauth") or ""
+        if raw and not secure.is_protected(raw):
+            # written by an older build's base64 fallback: never used, removed
+            self._cfg.update({"nexus_oauth": "", "nexus_user": None})
+            return
+        stored = secure.unprotect(raw)
         auth = None
         if stored:
             try:
                 auth = self._oauth_auth(json.loads(stored))
             except ValueError:
                 auth = None
-        if auth is None and not oauth.configured():
-            key = secure.unprotect(self._cfg.get("nexus_api_key"))
-            auth = nexus.KeyAuth(key) if key else None
         if auth:
             self._nexus = self._make_client(auth)
             self._nexus_user = self._cfg.get("nexus_user") or None
 
-    def _oauth_auth(self, token: dict) -> nexus.OAuthAuth:
-        def save(tok: dict) -> None:   # refreshed tokens replace the stored ones
+    def _store_token(self, tok: dict) -> bool:
+        """Save the sign-in with Windows DPAPI. If secure storage fails nothing is written to disk:
+        the sign-in lasts for this session only and any previously stored one is cleared."""
+        try:
             self._cfg.set("nexus_oauth", secure.protect(json.dumps(tok)))
-        return nexus.OAuthAuth(oauth.TokenStore(token, on_change=save))
+            self._nexus_session_only = False
+            return True
+        except secure.SecureStorageError as e:
+            log.warning("Nexus sign-in not saved: %s", e)
+            self._cfg.set("nexus_oauth", "")
+            self._nexus_session_only = True
+            return False
+
+    def _oauth_auth(self, token: dict) -> nexus.OAuthAuth:
+        return nexus.OAuthAuth(oauth.TokenStore(token, on_change=self._store_token))
 
     def _make_client(self, auth) -> nexus.NexusClient:
         client = nexus.NexusClient(auth, os.path.join(app_data_dir(), "nexus_cache.json"))
@@ -612,23 +628,11 @@ class Api:
         self._cfg.set("nexus_user", user)
         return {"ok": True, "user": user}
 
-    def nexus_login_key(self, api_key: str) -> dict:
-        """Personal API key sign-in. Testing builds only (before the OAuth client ID is set)."""
-        if oauth.configured():
-            return _err("Use \"Log in with Nexus Mods\" to connect your account.")
-        api_key = (api_key or "").strip()
-        if not api_key:
-            return _err("Paste your personal API key.")
-        client = self._make_client(nexus.KeyAuth(api_key))
-        try:
-            user = client.validate()
-        except nexus.NexusError as e:
-            return _err(str(e))
-        self._cfg.set("nexus_api_key", secure.protect(api_key))
-        return self._signed_in(client, user)
-
     def nexus_oauth_login(self) -> dict:
         """Browser sign-in with OAuth 2.0 + PKCE (runs as a task until the user approves)."""
+        if not oauth.configured():
+            return _err("This build has no Nexus Mods app ID, so it can't sign in to Nexus Mods.")
+
         def work(prog, cancelled):
             prog(0.1, "Approve the sign-in in your browser")
             try:
@@ -641,15 +645,17 @@ class Api:
                 user = client.validate()
             except nexus.NexusError as e:
                 raise RuntimeError(str(e)) from e
-            self._cfg.set("nexus_oauth", secure.protect(json.dumps(token)))
-            self._cfg.set("nexus_api_key", "")
-            return self._signed_in(client, user)
+            saved = self._store_token(token)
+            res = self._signed_in(client, user)
+            res["session_only"] = not saved
+            return res
         return self._task("nexus-oauth", work)
 
     def nexus_logout(self) -> dict:
         self._nexus, self._nexus_user, self._tracked = None, None, None
         self._nexus_validated = False
-        self._cfg.update({"nexus_api_key": "", "nexus_oauth": "", "nexus_user": None})
+        self._nexus_session_only = False
+        self._cfg.update({"nexus_oauth": "", "nexus_user": None})
         return {"ok": True}
 
     def nexus_status(self) -> dict:
@@ -663,7 +669,9 @@ class Api:
             except nexus.NexusError as e:
                 return {"ok": False, "user": None, "error": str(e), "has_key": True}
         return {"ok": True, "user": self._nexus_user, "has_key": bool(self._nexus),
-                "rate": self._nexus.rate if self._nexus else None}
+                "rate": self._nexus.rate if self._nexus else None,
+                "rate_limited_until": nexus.rate_limited_until() or None,
+                "session_only": self._nexus_session_only}
 
     def nexus_health(self, refresh: bool = False) -> dict:
         """Nexus service status for the UI: status-page summary plus failures the app saw itself."""
@@ -836,6 +844,9 @@ class Api:
             "log_errors": sum(len(v["errors"]) for v in issues.values()),
             "log_warnings": sum(len(v["warnings"]) for v in issues.values()),
             "logs_with_errors": [k for k, v in issues.items() if v["errors"]],
+            # lets the UI refresh the Logs page and "Mods named in errors" as soon as a log changes
+            "log_sig": self._issue_cache.signature,
+            "log_counts": {k: [len(v["errors"]), len(v["warnings"])] for k, v in issues.items()},
             "log_errors_fresh": any(v["errors"] and self._launch_mark and os.path.getmtime(v["path"]) >= self._launch_mark
                                     for v in issues.values()),
             "core_ok": all(c["installed"] for c in core),
@@ -1169,11 +1180,15 @@ class Api:
                 elif client:
                     unresolved_md5.append((key, mt["archive"]))
             # renamed downloads: Nexus MD5 lookup works on the archive itself
-            for key, path in unresolved_md5:
+            rate_stop = None
+            for key, path in unresolved_md5[:self.MD5_LOOKUP_LIMIT]:
                 if cancelled():
                     raise InterruptedError
                 try:
                     hits = client.md5_search(nexus.md5_file(path, self._md5_cache))
+                except nexus.NexusRateLimited as e:
+                    rate_stop = str(e)
+                    break
                 except (OSError, nexus.NexusError):
                     continue
                 if hits:
@@ -1184,62 +1199,24 @@ class Api:
                                       "name": mod.get("name"), "method": "download"}
                         by_download += 1
             # -- step 2: search Nexus by name (only for mods still unmatched), then verify
-            #    candidates against Nexus's file lists
-            by_name, suggested, search_error, verified = 0, 0, None, 0
+            #    candidates against Nexus's file lists. Sequential (one request at a time) and capped
+            #    per run; anything past the cap is left for the next Find on Nexus.
+            by_name, suggested, search_error, verified, deferred = 0, 0, rate_stop, 0, 0
             rest = [m for m in targets if m.key not in links and m.key not in suggestions]
-            if client and rest:
+            if client and rest and not rate_stop:
                 disabled_root = os.path.join(gd, TEMP_DISABLED_DIR)
-                done = [0]
-                lock = threading.Lock()
-
-                def one(m):
+                deferred = max(0, len(rest) - self.NAME_SEARCH_LIMIT)
+                rest = rest[:self.NAME_SEARCH_LIMIT]
+                for i, m in enumerate(rest, 1):
                     if cancelled():
-                        return None
-                    names = identify.local_names(m)
-                    terms = list(dict.fromkeys(t for n in names for t in identify.search_terms(n)))[:2]
-                    nodes = []
-                    for term in terms:
-                        try:
-                            nodes += client.any_search(term)
-                        except nexus.NexusError:
-                            pass
-                    self._learn_names(nodes)
-                    byid = {n["mod_id"]: n for n in nodes}
-                    cands = sorted(((n, max(identify.similarity(x, n["name"]) for x in names)) for n in byid.values()),
-                                   key=lambda t: -t[1])[:4]
-                    cands = [(c, sc) for c, sc in cands if f"{m.key}|{c['mod_id']}" not in rejected]
-                    installed = identify.installed_files(m, gd, disabled_root)
-                    best = None
-                    for cand, sc in cands[:3]:
-                        if sc < 0.5 or identify.numbers_conflict(m.name, cand["name"]):
-                            continue
-                        try:
-                            files = (client.files(cand["mod_id"], ttl=7 * 86400) or {}).get("files", [])
-                        except nexus.NexusError:
-                            continue
-                        files = sorted((f for f in files if f.get("content_preview_link")
-                                        and f.get("category_name") not in ("DELETED",)),
-                                       key=lambda f: -(f.get("uploaded_timestamp") or 0))[:10]
-                        for f in files:
-                            v = identify.verify_against_preview(m, client.content_preview(f["content_preview_link"]),
-                                                                installed)
-                            if v["coverage"] < 0.6 or v["precision"] < 0.2:
-                                continue
-                            rank = (v["coverage"], v["size_hits"], sc, f.get("uploaded_timestamp") or 0)
-                            if best is None or rank > best[0]:
-                                best = (rank, cand, f, v)
-                    with lock:
-                        done[0] += 1
-                        prog(0.7 + 0.3 * done[0] / len(rest), f"Checking Nexus {done[0]}/{len(rest)}: {m.name}")
-                    return m, cands, best
-
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    results = list(pool.map(one, rest))
-                for res in results:
-                    if not res:
-                        continue
-                    m, cands, best = res
+                        raise InterruptedError
+                    prog(0.7 + 0.3 * i / len(rest), f"Checking Nexus {i}/{len(rest)}: {m.name}")
+                    try:
+                        cands, best = self._name_match(client, m, gd, disabled_root, rejected)
+                    except nexus.NexusRateLimited as e:
+                        search_error = str(e)
+                        deferred += len(rest) - i + 1
+                        break
                     if best:
                         _, cand, f, v = best
                         exact_ver = v["size_total"] and v["size_hits"] == v["size_total"]
@@ -1256,7 +1233,7 @@ class Api:
                         suggestions[m.key] = {"local": m.name, "score": round(cands[0][1], 2),
                                               "options": [{"mod_id": c["mod_id"], "name": c["name"]} for c, _ in cands[:4]]}
                         suggested += 1
-            if client and self._cfg.get("auto_track"):
+            if client and self._cfg.get("auto_track") and not nexus.rate_limited_until():
                 try:
                     tracked = {t["mod_id"] for t in client.tracked()}
                     for lk in links.values():
@@ -1264,6 +1241,8 @@ class Api:
                             client.track(lk["mod_id"])
                             tracked.add(lk["mod_id"])
                     self._tracked = tracked
+                except nexus.NexusRateLimited as e:
+                    search_error = search_error or str(e)
                 except nexus.NexusError:
                     pass
             self._cfg.update({"nexus_links": links, "nexus_suggestions": suggestions})
@@ -1271,9 +1250,61 @@ class Api:
                 self._rescan()
             return {"checked": len(targets), "archives": len(archives), "by_download": by_download,
                     "verified": verified, "by_name": by_name, "by_url": by_url, "by_github": by_github, "suggested": sum(1 for m in targets if m.key in suggestions and m.key not in links), "logged_in": bool(client),
-                    "search_error": search_error, "identified": by_url + by_download + verified + by_name,
+                    "search_error": search_error, "deferred": deferred,
+                    "identified": by_url + by_download + verified + by_name,
                     "unlinked": sum(1 for m in targets if m.key not in links and m.key not in suggestions)}
         return self._task("identify", work)
+
+    # Per Find on Nexus run. Larger libraries are worked through over several runs instead of
+    # sending hundreds of requests at once.
+    NAME_SEARCH_LIMIT = 40     # mods searched by name
+    MD5_LOOKUP_LIMIT = 40      # renamed archives looked up by hash
+    VERIFY_CANDIDATES = 2      # best name matches whose file lists are checked
+    VERIFY_FILES = 5           # newest files per candidate whose content previews are compared
+
+    def _name_match(self, client, m, gd: str, disabled_root: str, rejected: set):
+        """Search Nexus for one mod by name and verify the best candidates against their file
+        lists. At most 1 search (2 if the first finds nothing) + VERIFY_CANDIDATES file-list
+        requests, all cached. NexusRateLimited propagates so the caller stops."""
+        names = identify.local_names(m)
+        terms = list(dict.fromkeys(t for n in names for t in identify.search_terms(n)))[:2]
+        nodes = []
+        for term in terms:
+            try:
+                nodes = client.search(term, count=20)
+            except nexus.NexusRateLimited:
+                raise
+            except nexus.NexusError:
+                nodes = []
+            if nodes:
+                break
+        self._learn_names(nodes)
+        byid = {n["mod_id"]: n for n in nodes}
+        cands = sorted(((n, max(identify.similarity(x, n["name"]) for x in names)) for n in byid.values()),
+                       key=lambda t: -t[1])[:4]
+        cands = [(c, sc) for c, sc in cands if f"{m.key}|{c['mod_id']}" not in rejected]
+        installed = identify.installed_files(m, gd, disabled_root)
+        best = None
+        for cand, sc in cands[:self.VERIFY_CANDIDATES]:
+            if sc < 0.5 or identify.numbers_conflict(m.name, cand["name"]):
+                continue
+            try:
+                files = (client.files(cand["mod_id"], ttl=7 * 86400) or {}).get("files", [])
+            except nexus.NexusRateLimited:
+                raise
+            except nexus.NexusError:
+                continue
+            files = sorted((f for f in files if f.get("content_preview_link")
+                            and f.get("category_name") not in ("DELETED",)),
+                           key=lambda f: -(f.get("uploaded_timestamp") or 0))[:self.VERIFY_FILES]
+            for f in files:
+                v = identify.verify_against_preview(m, client.content_preview(f["content_preview_link"]), installed)
+                if v["coverage"] < 0.6 or v["precision"] < 0.2:
+                    continue
+                rank = (v["coverage"], v["size_hits"], sc, f.get("uploaded_timestamp") or 0)
+                if best is None or rank > best[0]:
+                    best = (rank, cand, f, v)
+        return cands, best
 
     # Names of Nexus mods this app has already looked up (search results, linked mods). Used to
     # rank searches and sanity-check links locally. It only ever holds mods the user's own
@@ -1315,7 +1346,7 @@ class Api:
             except OSError:
                 pass
 
-    NAME_LOOKUP_LIMIT = 150   # per Find on Nexus run; IDs past this are left for the review queue
+    NAME_LOOKUP_LIMIT = 60    # per Find on Nexus run; IDs past this are left for the review queue
 
     def _lookup_names(self, client, ids: set, progress=None, cancelled=lambda: False) -> None:
         known = {m["mod_id"] for m in self._names().mods}
@@ -1328,8 +1359,10 @@ class Api:
                 progress(i / len(todo), f"Looking up linked Nexus pages {i}/{len(todo)}")
             try:
                 d = client.mod(mid, ttl=30 * 86400)
+            except nexus.NexusRateLimited:
+                break   # rate limited: stop and carry on with what we have
             except nexus.NexusError:
-                break   # rate limited or offline: carry on with what we have
+                continue
             if d and d.get("name"):
                 rows.append({"mod_id": mid, "name": d["name"]})
         self._learn_names(rows)
@@ -1352,7 +1385,7 @@ class Api:
             return {"ok": True, "results": []}
         local, live = self._names().search(term, top=25), []
         try:
-            live = client.any_search(term)
+            live = client.search(term, count=20)
             self._learn_names(live)
         except nexus.NexusError as e:
             if not local:
@@ -1387,6 +1420,9 @@ class Api:
         return {"ok": True}
 
     # ------------------------------------------------------------- update checks
+    UNCHANGED_TTL = 28 * 86400    # Nexus's "updated" list covers a month; details cached for less than that stay valid
+    UPDATE_REQUEST_LIMIT = 250    # fresh API requests per check; the rest continue on the next check
+
     def nexus_check_updates(self, keys: list[str] | None = None) -> dict:
         """Check Nexus-linked mods, frameworks and GitHub-linked mods for newer versions."""
         try:
@@ -1413,23 +1449,36 @@ class Api:
                         "unlinked": len(self._unlinked_mods())}
             items = [(m.key, m.nexus_id, m.version or (self._link_of(m, links) or {}).get("version"), m) for m in mods] + \
                     [(f"core:{c['name']}", c["nexus_id"], c.get("version"), None) for c in core if c["installed"]]
-            recent = set()
-            try:  # one request says which mods changed this month; the rest can come from cache
-                recent = {u["mod_id"] for u in client.updated("1m")}
-            except nexus.NexusError:
-                pass
-            n_updates = n_gh
+            # One request lists every Cyberpunk mod with activity in the last month. A mod that
+            # isn't on it hasn't changed, so its cached details (up to 28 days old) are still
+            # current; a mod that is on it is fetched again only if the cache predates the change.
+            # If this request fails (including HTTP 429) the check stops: there is no per-mod fallback.
+            try:
+                changed = {u["mod_id"]: max(u.get("latest_file_update") or 0, u.get("latest_mod_activity") or 0)
+                           for u in client.updated("1m") if u.get("mod_id")}
+            except nexus.NexusError as e:
+                raise RuntimeError(str(e)) from e
+            ttl = self.UNCHANGED_TTL
+            start_requests = client.requests_made
+            n_updates, deferred = n_gh, 0
+            # mods whose details are already cached and current go first, then the rest
+            items.sort(key=lambda it: (it[1] in changed or not client.has_cached(f"mod:{it[1]}")))
             for i, (key, mid, installed, m) in enumerate(items, 1):
                 if cancelled():
                     raise InterruptedError
+                if client.requests_made - start_requests >= self.UPDATE_REQUEST_LIMIT:
+                    deferred = len(items) - i + 1   # the rest continue from cache on the next check
+                    break
                 label = key[5:] if key.startswith("core:") else m.name
                 prog(i / max(len(items), 1), f"{i}/{len(items)}  {label}")
-                ttl = 120 if mid in recent else 6 * 3600
+                since = changed.get(mid)
                 try:
-                    d = client.mod(mid, ttl=ttl) or {}
+                    d = client.mod(mid, ttl=ttl, since=since) or {}
+                except nexus.NexusRateLimited as e:
+                    raise RuntimeError(str(e)) from e
                 except nexus.NexusError as e:
-                    if "rate limit" in str(e) or "rejected" in str(e):
-                        raise
+                    if "rejected" in str(e):
+                        raise RuntimeError(str(e)) from e
                     log.warning("mod %s lookup failed: %s", mid, e)
                     continue
                 latest = d.get("version")
@@ -1438,7 +1487,9 @@ class Api:
                 if not installed and m is not None:
                     mtime = identify.newest_mtime(gd, m, disabled_root)
                     try:
-                        est = client.estimate_installed(mid, mtime)
+                        est = client.estimate_installed(mid, mtime, ttl=ttl, since=since)
+                    except nexus.NexusRateLimited as e:
+                        raise RuntimeError(str(e)) from e
                     except nexus.NexusError:
                         est = None
                     if est and est.get("version"):
@@ -1451,7 +1502,7 @@ class Api:
                 if update and m is not None and basis == "exact":
                     # The page version is the main file's; optional files have their own.
                     # Check each installed piece against the mod's file list instead.
-                    res = self._file_check(client, m, mid, links, ttl)
+                    res = self._file_check(client, m, mid, links, ttl, since)
                     if res is not None:
                         update, outdated = res["update"], res["outdated"]
                         latest, file_id = res.get("latest") or latest, res.get("file_id")
@@ -1464,15 +1515,18 @@ class Api:
                 n_updates += update
             self._updates_checked = time.time()
             self._save_updates()
-            return {"checked": len(items) + len(gh_mods), "updates": n_updates, "rate": client.rate,
-                    "linked": len(mods), "unlinked": len(self._unlinked_mods())}
+            return {"checked": len(items) - deferred + len(gh_mods), "updates": n_updates, "rate": client.rate,
+                    "linked": len(mods), "unlinked": len(self._unlinked_mods()), "deferred": deferred,
+                    "requests": client.requests_made - start_requests}
         return self._task("updates", work)
 
-    def _file_check(self, client, m, mid: int, links: dict, ttl: int) -> dict | None:
+    def _file_check(self, client, m, mid: int, links: dict, ttl: int, since: float | None = None) -> dict | None:
         """Per-file update status for a linked mod (and each piece of a grouped mod).
         None when the file list can't tell, so the caller keeps the page-version result."""
         try:
-            files = client.files(mid, ttl=ttl)
+            files = client.files(mid, ttl=ttl, since=since)
+        except nexus.NexusRateLimited as e:
+            raise RuntimeError(str(e)) from e
         except nexus.NexusError:
             return None
         pieces = [(k, links.get(k)) for k in self._members(m)]
@@ -1760,42 +1814,32 @@ class Api:
             client = self._client()
         except RuntimeError as e:
             return _err(str(e))
+        # One request per list page (cards come straight from GraphQL), cached. If a request
+        # fails, including HTTP 429, the error is shown: no other endpoint is tried instead.
+        more = False
         try:
             if kind == "search":
                 term = (term or "").strip()
                 mid = nexus.parse_mod_id(term)
                 if mid and ("nexusmods.com" in term or term.isdigit()):
-                    ids = [mid]
+                    mods = self._fetch_mods(client, [mid])
+                elif term:
+                    found = client.search(term, count=self.BROWSE_SEARCH_MAX, cards=True)
+                    self._learn_names(found)
+                    ranked = identify.merge_ranked(term, found, top=self.BROWSE_SEARCH_MAX)
+                    mods = ranked[offset:offset + count]
+                    more = offset + count < len(ranked)
                 else:
-                    live = []
-                    try:
-                        live = client.any_search(term) if term else []
-                        self._learn_names(live)
-                    except nexus.NexusError:
-                        pass
-                    ranked = identify.merge_ranked(term, live, self._names().search(term, top=60), top=60) if term else []
-                    ids = [x["mod_id"] for x in ranked][offset:offset + count]
-                mods = self._fetch_mods(client, ids)
+                    mods = []
+            elif kind == "trending":   # published in the last 7 days, most endorsed first
+                ranked = client.trending(days=7)
+                mods = [x["card"] for x in ranked[offset:offset + count]]
+                more = offset + count < len(ranked)
+            elif kind in ("latest_added", "latest_updated"):
+                mods = client.listing("createdAt" if kind == "latest_added" else "updatedAt", offset, count)
+                more = len(mods) == count
             else:
-                mods, more = None, False
-                if kind == "trending":   # published in the last 7 days, most endorsed first
-                    try:
-                        ranked = client.trending(days=7)
-                        page = ranked[offset:offset + count]
-                        cards = [x["card"] for x in page if x.get("card")]
-                        mods = cards if len(cards) == len(page) else self._fetch_mods(client, [x["mod_id"] for x in page])
-                        more = offset + count < len(ranked)
-                    except nexus.NexusError:
-                        mods = None
-                elif kind in ("latest_added", "latest_updated"):
-                    try:   # sorted listing with paging; falls back to Nexus's 10-item feed
-                        ids = client.sorted_ids("createdAt" if kind == "latest_added" else "updatedAt", offset, count)
-                        mods = self._fetch_mods(client, ids)
-                        more = len(ids) == count
-                    except nexus.NexusError:
-                        mods = None
-                if mods is None:
-                    mods = client.feed(kind) if offset == 0 else []
+                return _err("Unknown list.")
         except nexus.NexusError as e:
             return _err(str(e))
         installed = {m.nexus_id: m.key for m in self._mods if m.nexus_id}
@@ -1807,23 +1851,25 @@ class Api:
             c["installed_key"] = installed.get(d.get("mod_id"))
             c["tracked"] = (d.get("mod_id") in self._tracked) if self._tracked is not None else None
             cards.append(c)
-        if kind == "search":
-            more = len(cards) >= count and offset + count < 60
         return {"ok": True, "mods": cards, "more": bool(more)}
+
+    BROWSE_SEARCH_MAX = 40
 
     @staticmethod
     def _fetch_mods(client, ids: list[int]) -> list[dict]:
-        """Mod details for a list of IDs (parallel, cached), each tagged with the ID we asked for."""
-        from concurrent.futures import ThreadPoolExecutor
-
-        def one(i):
+        """Mod details for a few IDs, one at a time (cached), each tagged with the ID we asked for.
+        A rate limit stops the loop."""
+        out = []
+        for i in dict.fromkeys(ids):
             try:
                 d = client.mod(i)
+            except nexus.NexusRateLimited:
+                raise
             except nexus.NexusError:
-                return None
-            return {**d, "mod_id": d.get("mod_id") or i} if d else None
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            return [d for d in pool.map(one, list(dict.fromkeys(ids))) if d]
+                continue
+            if d:
+                out.append({**d, "mod_id": d.get("mod_id") or i})
+        return out
 
     def nexus_mod_page(self, mod_id: int) -> dict:
         """Details + downloadable files for the Browse detail view."""

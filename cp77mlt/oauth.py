@@ -10,8 +10,8 @@ The app is a public client: there is no client secret, PKCE protects the exchang
 stored only on the user's PC, encrypted with Windows DPAPI (see secure.py), and sent only to
 users.nexusmods.com and api.nexusmods.com.
 
-CLIENT_ID is issued by Nexus Mods when the application is registered. Until it's set, the
-"Log in with Nexus Mods" button is hidden and testing builds use a personal API key.
+CLIENT_ID is issued by Nexus Mods when the application is registered. Until it's set, Nexus
+sign-in isn't available. Personal API keys are not supported.
 """
 from __future__ import annotations
 

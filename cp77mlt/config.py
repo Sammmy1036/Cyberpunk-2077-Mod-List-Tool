@@ -29,18 +29,16 @@ DEFAULTS: dict = {
     "mo2_profile": "",
     "mo2_executable": "",           # MO2 executable title used to launch the game
     "launch_via": "auto",           # auto | exe | store | mo2
-    "nexus_api_key": "",            # DPAPI-protected (see secure.py); testing builds only
     "nexus_oauth": "",              # DPAPI-protected OAuth tokens (access, refresh, expiry)
     "nexus_user": None,             # last known account name/avatar/membership, shown without a request at launch
-    "nexus_include_adult": False,   # include adult mods in Nexus website search results
+    "nexus_include_adult": False,   # include adult mods in Nexus search results
     "nexus_links": {},              # mod key -> {mod_id, file_id, version, name}
-    "nexus_check_on_start": False,
     "install_records": {},          # mod key -> {mod_id, file_id, version, files[]}
     "nexus_suggestions": {},        # mod key -> {local, options[], score} awaiting user confirmation
     "nexus_rejected": [],           # "modkey|nexus_id" pairs the user said aren't a match
     "download_folders": [],         # extra folders with downloaded mod archives
     "nxm_previous_handler": "",
-    "auto_track": True,
+    "auto_track": True,               # track a mod on Nexus when the user links it
     "queue_include_disabled": False,  # list disabled mods in the Nexus link queue
     "backup_dir": "",                 # mod backups folder ("" = Documents\Cyberpunk 2077 Mod Backups)
     "backup_schedule": "off",         # off | daily | weekly | monthly
@@ -82,6 +80,11 @@ def documents_dir() -> str:
     return os.path.join(os.path.expanduser("~"), "Documents")
 
 
+# Settings from older builds that are removed on load. The personal API key isn't supported
+# (OAuth only), and update checks only ever run when the user clicks Check for updates.
+REMOVED_KEYS = ("nexus_api_key", "nexus_check_on_start")
+
+
 class Config:
     def __init__(self, path: str | None = None):
         self.path = path or os.path.join(app_data_dir(), "settings.json")
@@ -104,6 +107,10 @@ class Config:
                         os.replace(self.path, self.path + ".corrupt")
                     except OSError:
                         pass
+            if any(k in self.data for k in REMOVED_KEYS):
+                for k in REMOVED_KEYS:
+                    self.data.pop(k, None)
+                self.save()
             if not self.data.get("migrated_from_registry"):
                 self._migrate_registry()
                 self.data["migrated_from_registry"] = True
@@ -168,10 +175,10 @@ class Config:
             self.save()
 
     def public(self) -> dict:
-        """Settings safe to hand to the UI (never the API key or OAuth tokens)."""
+        """Settings safe to hand to the UI (never the OAuth tokens)."""
         with self._lock:
             out = {k: copy.deepcopy(v) for k, v in self.data.items()
-                   if k not in ("nexus_api_key", "nexus_oauth", "install_records", "nexus_links", "nexus_suggestions",
+                   if k not in ("nexus_oauth", "install_records", "nexus_links", "nexus_suggestions",
                                 "nexus_rejected", "nxm_previous_handler", "github_links", "install_groups", "manual_groups")}
             out["output_dir_effective"] = self.data.get("output_dir") or documents_dir()
             return out

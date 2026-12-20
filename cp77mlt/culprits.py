@@ -36,6 +36,7 @@ class ModIndex:
         self.names: dict[str, set[str]] = {}     # 'marmur_bank_removal.xl' -> {key}
         self.folders: dict[str, set[str]] = {}   # 'oldhud' -> {key}   (dir components)
         self.labels: dict[str, set[str]] = {}    # 'foo' -> {key}      (CET/RED4ext/REDmod folder names)
+        self._spaced: list[str] | None = None    # file names containing spaces, longest first
         disabled_root = os.path.join(game_dir, TEMP_DISABLED_DIR) if game_dir else ""
         for m in mods:
             if m.source == "mo2":
@@ -69,6 +70,11 @@ class ModIndex:
                 if n >= _MAX_DIR_FILES:
                     return
 
+    def _spaced_names(self) -> list[str]:
+        if getattr(self, "_spaced", None) is None:
+            self._spaced = sorted((n for n in self.names if " " in n), key=len, reverse=True)
+        return self._spaced
+
     @staticmethod
     def _one(keys: set[str] | None) -> str | None:
         return next(iter(keys)) if keys and len(keys) == 1 else None
@@ -84,7 +90,16 @@ class ModIndex:
                     best = (p, key)
         if best:
             return best[1]
-        # 2) a file name that belongs to exactly one mod
+        # 2) a file name that belongs to exactly one mod. Names with spaces
+        #    ("Japantown Holographic Ad Remover.xl") are looked up whole first, since the token
+        #    pattern below stops at whitespace and would only see "Remover.xl".
+        for name in self._spaced_names():
+            i = low.find(name)
+            if i >= 0 and (i == 0 or not low[i - 1].isalnum()) and \
+                    (i + len(name) == len(low) or not (low[i + len(name)].isalnum() or low[i + len(name)] == ".")):
+                k = self._one(self.names.get(name))
+                if k:
+                    return k
         for tok in _FILE_TOKEN.findall(low):
             k = self._one(self.names.get(tok))
             if k:
@@ -104,14 +119,21 @@ class ModIndex:
         return None
 
 
+def match_with_hint(index: ModIndex, line: str, hint: str | None) -> str | None:
+    """The mod a log line is about: named in the line itself, else in its context hint
+    (the same thread's previous line, see logs.ThreadContext)."""
+    return index.match(line) or (index.match(hint) if hint else None)
+
+
 def summarize(index: ModIndex, issues: dict[str, dict], mods_by_key: dict[str, Mod]) -> list[dict]:
     """Mods named in log errors/warnings, most errors first.
-    issues: logs.IssueCache().issues() -> {log name: {path, errors[], warnings[]}}"""
+    issues: logs.IssueCache().issues() -> {log name: {path, errors[], warnings[], *_hints[]}}"""
     out: dict[str, dict] = {}
     for log_name, data in issues.items():
         for kind in ("errors", "warnings"):
-            for line in data.get(kind) or []:
-                key = index.match(line)
+            hints = data.get(kind[:-1] + "_hints") or []
+            for i, line in enumerate(data.get(kind) or []):
+                key = match_with_hint(index, line, hints[i] if i < len(hints) else None)
                 if not key or key not in mods_by_key:
                     continue
                 c = out.setdefault(key, {"key": key, "name": mods_by_key[key].name, "errors": 0, "warnings": 0,

@@ -329,6 +329,25 @@ input:focus, select:focus { border-color: var(--yellow); outline: none; }
 .drawer-err { display: flex; align-items: center; gap: 12px; }
 .drawer-err .btn { margin-left: auto; flex: none; }
 .fix-opts { display: grid; gap: 10px; margin-bottom: 4px; }
+/* Fix window: wide enough for an ArchiveXL error line to sit on one line */
+.modal.fix-modal { width: min(1400px, 96vw); }
+.fix-err-h { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 0 6px; }
+.fix-lines { font-family: var(--mono); font-size: 11.5px; line-height: 1.6; max-height: 42vh; overflow: auto;
+  border: 1px solid var(--graphite); background: var(--surface); padding: 6px 0; margin-bottom: 16px; }
+.fix-lines > div { white-space: pre; padding: 1px 12px; color: #FFB3BF; }
+.fix-lines > div:nth-child(even) { background: rgba(255,255,255,.025); }
+.fix-lines > div:hover { background: rgba(255,46,76,.10); }
+
+/* text the user can select and copy (pywebview disables selection everywhere else) */
+.selectable, .selectable * { -webkit-user-select: text; user-select: text; cursor: text; }
+.selectable button, .selectable button * { -webkit-user-select: none; user-select: none; cursor: pointer; }
+.selectable ::selection { background: rgba(252,238,10,.35); color: #fff; }
+.ctx-menu { position: fixed; z-index: 100; min-width: 190px; background: var(--black); border: 1px solid var(--yellow);
+  padding: 4px 0; box-shadow: 0 8px 24px rgba(0,0,0,.6); }
+.ctx-menu button { display: block; width: 100%; text-align: left; background: none; border: 0; color: inherit;
+  font: inherit; font-size: 13px; padding: 7px 14px; cursor: pointer; }
+.ctx-menu button:hover:not(:disabled) { background: var(--yellow); color: var(--black); }
+.ctx-menu button:disabled { opacity: .4; cursor: default; }
 .fix-opts > div { display: grid; grid-template-columns: 170px 1fr; gap: 14px; align-items: center; }
 .fix-opts p { margin: 0; color: var(--bone-dim); font-size: 13px; }
 

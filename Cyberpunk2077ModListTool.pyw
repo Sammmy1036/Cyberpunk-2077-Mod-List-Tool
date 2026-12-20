@@ -38,6 +38,21 @@ def acquire_single_instance():
     return handle  # keep a reference for the process lifetime
 
 
+def web_url() -> str:
+    """index.html tagged with a hash of the web files. The WebView2 cache persists between runs,
+    so without this an updated app.js/app.css could keep loading from an old cached copy."""
+    import hashlib
+    h = hashlib.sha1()
+    web = os.path.dirname(WEB_INDEX)
+    for name in sorted(os.listdir(web)):
+        p = os.path.join(web, name)
+        if os.path.isfile(p):
+            h.update(name.encode())
+            with open(p, "rb") as f:
+                h.update(f.read())
+    return f"{WEB_INDEX}?v={h.hexdigest()[:12]}"
+
+
 def own_http_port(preferred):
     """The local port this app's screens are served from. pywebview puts every app with private_mode=False on
     the same port (42001), so two pywebview apps open at once (this and Quantum, say) both show whichever one
@@ -105,7 +120,7 @@ def main() -> int:
         pass
     geo = winstate.initial(api._cfg.get("window"))  # reopen where it was last closed
     window = webview.create_window(
-        APP_NAME, url=WEB_INDEX, js_api=api, min_size=(winstate.MIN_W, winstate.MIN_H),
+        APP_NAME, url=web_url(), js_api=api, min_size=(winstate.MIN_W, winstate.MIN_H),
         background_color="#08080A", text_select=False, **geo,
     )
     api.attach(window)

@@ -250,7 +250,7 @@ def test_parse_nxm():
 
 def test_estimate_installed_version():
     c = nexus.NexusClient.__new__(nexus.NexusClient)
-    c.files = lambda mid, ttl=0: {"files": [
+    c.files = lambda mid, ttl=0, since=None: {"files": [
         {"category_name": "OLD_VERSION", "version": "1.0", "uploaded_timestamp": 1_700_000_000},
         {"category_name": "OLD_VERSION", "version": "1.1", "uploaded_timestamp": 1_720_000_000},
         {"category_name": "MAIN", "version": "1.2", "uploaded_timestamp": 1_740_000_000}]}
@@ -581,14 +581,18 @@ def test_update_check_respects_optional_files(game, tmp_path):
 
     class FakeClient:
         rate = {}
+        requests_made = 0
+
+        def has_cached(self, key):
+            return False
 
         def updated(self, _p):
             return []
 
-        def mod(self, mid, ttl=0):
+        def mod(self, mid, ttl=0, since=None):
             return {"version": "2.6", "name": "AMM"}
 
-        def files(self, mid, ttl=0):
+        def files(self, mid, ttl=0, since=None):
             return {"files": [{"file_id": 2, "version": "2.6", "category_name": "MAIN"},
                               {"file_id": 3, "version": "1.1", "category_name": "OPTIONAL"}]}
 
@@ -619,11 +623,18 @@ def test_update_of_one_piece_keeps_the_others(game, tmp_path):
 
 # --- trending (7 days) / tracked cache ------------------------------------------------
 class _Resp:
-    def __init__(self, body):
-        self._b = body
+    def __init__(self, body, status=200, headers=None):
+        self._b, self.status_code, self.headers = body, status, headers or {}
+        self.content, self.text = b"{}", ""
 
     def json(self):
         return self._b
+
+
+def _auth():
+    from cp77mlt import oauth
+    import time as _t
+    return nexus.OAuthAuth(oauth.TokenStore({"access_token": "AT", "refresh_token": "RT", "expires_at": _t.time() + 3600}))
 
 
 def test_trending_is_last_7_days_ranked_by_endorsements(monkeypatch):
@@ -636,11 +647,12 @@ def test_trending_is_last_7_days_ranked_by_endorsements(monkeypatch):
              {"modId": 3, "name": "old classic", "createdAt": iso(400), "endorsements": 99999}]
     calls = []
 
-    def post(url, json=None, timeout=None):
+    def request(method, url, json=None, timeout=None):
+        assert url == nexus.GRAPHQL
         calls.append(json["variables"]["o"])
         return _Resp({"data": {"mods": {"nodes": nodes if json["variables"]["o"] == 0 else []}}})
-    c = nexus.NexusClient("k")
-    monkeypatch.setattr(c.session, "post", post)
+    c = nexus.NexusClient(_auth())
+    monkeypatch.setattr(c.session, "request", request)
     res = c.trending(days=7)
     assert [x["mod_id"] for x in res] == [2, 1]        # all-time hit (3) excluded, ranked by endorsements
     assert res[0]["card"]["name"] == "new high" and res[0]["card"]["status"] == "published"
@@ -656,7 +668,7 @@ def test_to_timestamp_formats():
 
 
 def test_tracked_list_is_cached_between_page_visits(monkeypatch):
-    c = nexus.NexusClient("k")
+    c = nexus.NexusClient(_auth())
     hits = []
 
     def req(method, path, **kw):
@@ -888,3 +900,71 @@ def test_download_all_mirrors_dead_reports_nexus_side(tmp_path, monkeypatch):
     assert e.value.diagnosis["where"] == "nexus" and "Nexus's end" in str(e.value)
     assert nh.health.snapshot()["level"] == "down"
     nh.health.record_success()
+
+
+# --- log lines that don't name their mod -----------------------------------------------
+def _index(names: dict[str, str]):
+    from cp77mlt import culprits
+    idx = culprits.ModIndex.__new__(culprits.ModIndex)
+    idx.paths, idx.folders, idx.labels = {}, {}, {}
+    idx.names = {n.lower(): {k} for n, k in names.items()}
+    return idx
+
+
+def test_archivexl_errors_use_the_same_threads_previous_line():
+    """Real ArchiveXL log: 'Line #725: ...' follows 'Loading "ExteriorTrashRemoverH10.xl"...' and
+    'Line #184: ...' follows 'Loading "H10MegabuildingUnlocked.xl"...'; the 'No patches applied'
+    warnings follow the H10 errors. Thread ids keep interleaved threads apart."""
+    from cp77mlt import culprits
+    from types import SimpleNamespace as NS
+    path = os.path.join(os.path.dirname(__file__), "fixtures", "archivexl_context.log")
+    data = logs.extract_issues(path)
+    assert len(data["errors"]) == 4 and len(data["warnings"]) == 2
+    idx = _index({"H10MegabuildingUnlocked.xl": "h10", "ExteriorTrashRemoverH10.xl": "trash",
+                  "JapantownGarage.xl": "jg"})
+    by_key = {"h10": NS(name="H10 Megabuilding Unlocked"), "trash": NS(name="Exterior Trash Remover H10"),
+              "jg": NS(name="Japantown Garage")}
+    res = {c["key"]: (c["errors"], c["warnings"]) for c in culprits.summarize(idx, {"ArchiveXL": {"path": path, **data}}, by_key)}
+    assert res == {"h10": (3, 2), "trash": (1, 0)}
+
+
+def test_context_hint_needs_the_same_thread():
+    ctx = logs.ThreadContext()
+    assert ctx.feed('[2026-12-19 15:09:32.423] [1] [info] Loading "A.xl"...') is None
+    ctx.feed('[2026-12-19 15:09:32.424] [2] [info] Loading "B.xl"...')
+    assert "A.xl" in ctx.feed("[2026-12-19 15:09:32.462] [1] [error] Line #725: bad index")
+    assert ctx.feed("ERROR - no thread id here") is None
+
+
+def test_archivexl_names_with_spaces_and_block_warnings():
+    """Second real log: 'Japantown Holographic Ad Remover.xl' has spaces in its name, and the
+    'Some patches have not been applied' warning comes after other mods' 'Applying changes' lines."""
+    from cp77mlt import culprits
+    from types import SimpleNamespace as NS
+    path = os.path.join(os.path.dirname(__file__), "fixtures", "archivexl_context2.log")
+    data = logs.extract_issues(path)
+    assert len(data["errors"]) == 5 and len(data["warnings"]) == 2
+    idx = _index({"H10MegabuildingUnlocked.xl": "h10", "ExteriorTrashRemoverH10.xl": "trash",
+                  "Japantown Holographic Ad Remover.xl": "holo", "Vending Maching Remover.xl": "vend",
+                  "JapantownGarage.xl": "jg", "Japantown_Elevator.xl": "jel"})
+    by_key = {k: NS(name=k) for k in ("h10", "trash", "holo", "vend", "jg", "jel")}
+    res = {c["key"]: (c["errors"], c["warnings"]) for c in culprits.summarize(idx, {"ArchiveXL": {"path": path, **data}}, by_key)}
+    assert res == {"h10": (2, 1), "trash": (1, 0), "holo": (2, 1)}
+
+
+def test_log_signature_changes_while_the_game_writes(tmp_path):
+    """The UI refreshes the Logs page when this changes: a new error appended mid-session must
+    show up without leaving and reopening the tab."""
+    d = tmp_path / "red4ext" / "plugins" / "ArchiveXL"
+    d.mkdir(parents=True)
+    log = d / "ArchiveXL-2026-12-19-15-35-00.log"
+    log.write_text('[2026-12-19 15:35:00.059] [2236] [info] ArchiveXL 1.29.1 is starting...\n')
+    cache = logs.IssueCache()
+    first = cache.issues(str(tmp_path))
+    sig = cache.signature
+    assert sig and first["ArchiveXL"]["errors"] == []
+    assert cache.issues(str(tmp_path)) and cache.signature == sig          # nothing changed
+    with open(log, "a") as f:   # the game hits a new area and ArchiveXL logs an error
+        f.write("[2026-12-19 15:40:00.000] [5332] [error] [WorldStreaming] Foo.xl: The target node #1 has 2 actor(s)\n")
+    again = cache.issues(str(tmp_path))
+    assert cache.signature != sig and len(again["ArchiveXL"]["errors"]) == 1
