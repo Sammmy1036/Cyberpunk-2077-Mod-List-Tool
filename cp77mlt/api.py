@@ -459,6 +459,9 @@ class Api:
                 key = culprits.match_with_hint(idx, ln, hint)
                 if key in names:
                     row["m"], row["mn"] = key, names[key]
+                    part = culprits.part_for(self._mods_by_key[key], ln, hint)
+                    if part is not None:
+                        row["mp"] = culprits.part_label(part)
             out.append(row)
         return {"ok": True, "name": name, "path": p, "lines": out}
 
@@ -486,6 +489,9 @@ class Api:
             m = self._mods_by_key[c["key"]]
             newest = identify.newest_mtime(gd, m, disabled_root) if m.source != "mo2" else 0
             out.append({**{k: v for k, v in c.items() if k != "log_mtime"},
+                        # several parts grouped because they're linked to the same Nexus page
+                        "group_parts": len(m.members or []) if len(m.members or []) > 1 else 0,
+                        "manual_group": m.manual_group,
                         "source": m.source, "enabled": m.enabled, "nexus_id": m.nexus_id,
                         "github": (gh.get(m.key) or {}).get("repo"), "version": m.version,
                         "update": self._updates.get(m.key),

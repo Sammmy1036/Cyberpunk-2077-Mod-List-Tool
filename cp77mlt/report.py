@@ -59,8 +59,11 @@ def generate(path: str, *, game_dir: str, game_version: str, phantom_liberty: bo
                     w(f"\n{name} ({len(data['errors'])}):\n{RULE}\n")
                     hints = data.get("error_hints") or []
                     for i, line in enumerate(data["errors"][:200]):
-                        key = culprits.match_with_hint(idx, line, hints[i] if i < len(hints) else None)
-                        w(line + (f"   <-- {by_key[key].name}" if key in by_key else "") + "\n")
+                        hint = hints[i] if i < len(hints) else None
+                        key = culprits.match_with_hint(idx, line, hint)
+                        part = culprits.part_for(by_key[key], line, hint) if key in by_key else None
+                        who = (f"{culprits.part_label(part)} (part of {by_key[key].name})" if part is not None else by_key[key].name) if key in by_key else ""
+                        w(line + (f"   <-- {who}" if who else "") + "\n")
                 w("=" * 100 + "\n")
 
         if include_grouped:

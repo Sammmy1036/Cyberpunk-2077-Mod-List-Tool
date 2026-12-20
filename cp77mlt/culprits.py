@@ -119,6 +119,34 @@ class ModIndex:
         return None
 
 
+def part_for(mod: Mod, line: str, hint: str | None = None):
+    """For a mod made of several grouped parts: the part (Component) a log line names, so the UI
+    can say "Mod › FanRemover.archive.xl" instead of blaming the whole group. None otherwise."""
+    if len(getattr(mod, "members", None) or []) < 2:
+        return None
+    for text in (line, hint):
+        if not text:
+            continue
+        low = text.lower().replace("\\", "/")
+        best = None
+        for c in mod.components:
+            for rel in c.rel_paths:
+                rel = rel.lower()
+                for cand in (rel, rel.rsplit("/", 1)[-1]):
+                    i = low.find(cand)
+                    if i >= 0 and (i == 0 or not low[i - 1].isalnum()) and \
+                            (i + len(cand) == len(low) or not (low[i + len(cand)].isalnum() or low[i + len(cand)] == ".")):
+                        if best is None or len(cand) > best[0]:
+                            best = (len(cand), c)
+        if best:
+            return best[1]
+    return None
+
+
+def part_label(c) -> str:
+    return c.rel_paths[0].rsplit("/", 1)[-1] if c.rel_paths else c.name
+
+
 def match_with_hint(index: ModIndex, line: str, hint: str | None) -> str | None:
     """The mod a log line is about: named in the line itself, else in its context hint
     (the same thread's previous line, see logs.ThreadContext)."""
@@ -137,8 +165,15 @@ def summarize(index: ModIndex, issues: dict[str, dict], mods_by_key: dict[str, M
                 if not key or key not in mods_by_key:
                     continue
                 c = out.setdefault(key, {"key": key, "name": mods_by_key[key].name, "errors": 0, "warnings": 0,
-                                         "logs": [], "lines": [], "log_mtime": 0.0})
+                                         "logs": [], "lines": [], "log_mtime": 0.0, "parts": []})
                 c[kind] += 1
+                part = part_for(mods_by_key[key], line, hints[i] if i < len(hints) else None)
+                if part is not None:
+                    p = next((x for x in c["parts"] if x["member"] == part.member), None)
+                    if p is None:
+                        p = {"member": part.member, "label": part_label(part), "errors": 0, "warnings": 0}
+                        c["parts"].append(p)
+                    p[kind] += 1
                 if log_name not in c["logs"]:
                     c["logs"].append(log_name)
                 if kind == "errors" and len(c["lines"]) < 20:

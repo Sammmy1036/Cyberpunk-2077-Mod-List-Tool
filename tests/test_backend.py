@@ -968,3 +968,37 @@ def test_log_signature_changes_while_the_game_writes(tmp_path):
         f.write("[2026-12-19 15:40:00.000] [5332] [error] [WorldStreaming] Foo.xl: The target node #1 has 2 actor(s)\n")
     again = cache.issues(str(tmp_path))
     assert cache.signature != sig and len(again["ArchiveXL"]["errors"]) == 1
+
+
+def test_errors_name_the_part_of_a_grouped_mod(tmp_path):
+    """FanRemover.archive.xl and 'Braindance Remover.xl' are linked to the same Nexus page, so they're
+    grouped as one mod. An error in FanRemover must say it's that part, and the part can be split out."""
+    from cp77mlt.api import Api
+    from cp77mlt.config import Config
+    gd = tmp_path / "Cyberpunk 2077"
+    for rel in ("bin/x64/Cyberpunk2077.exe", "archive/pc/mod/Braindance Remover.xl", "archive/pc/mod/FanRemover.archive.xl",
+                "archive/pc/mod/ExteriorTrashRemoverH10.xl"):
+        p = gd / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+    log = gd / "red4ext/plugins/ArchiveXL/ArchiveXL-2026-12-19-17-42-30.log"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(open(os.path.join(os.path.dirname(__file__), "fixtures", "archivexl_grouped_part.log"), "rb").read())
+    api = Api(Config(str(tmp_path / "s.json")))
+    api._cfg.set("game_dir", str(gd))
+    api._cfg.set("nexus_links", {"loose:braindanceremover": {"mod_id": 11382, "name": "H10 Braindance Holographic Ad Remover"},
+                                 "loose:fanremover": {"mod_id": 11382}})
+    api._ensure_scan()
+    grouped = [m for m in api._mods if len(m.members) > 1]
+    assert len(grouped) == 1 and grouped[0].name == "H10 Braindance Holographic Ad Remover"
+    cs = api.log_culprits()["culprits"]
+    assert len(cs) == 1
+    c = cs[0]
+    assert (c["errors"], c["warnings"], c["group_parts"]) == (1, 1, 2)
+    assert [(p["label"], p["errors"], p["warnings"]) for p in c["parts"]] == [("FanRemover.archive.xl", 1, 1)]
+    rows = [r for r in api.read_log("ArchiveXL")["lines"] if r.get("m")]
+    assert [r.get("mp") for r in rows] == ["FanRemover.archive.xl", "FanRemover.archive.xl"]
+    # "List FanRemover.archive.xl separately"
+    assert api.nexus_unlink(c["parts"][0]["member"])["ok"]
+    cs = {x["name"]: (x["errors"], x["group_parts"]) for x in api.log_culprits()["culprits"]}
+    assert len(cs) == 1 and list(cs.values()) == [(1, 0)] and "FanRemover" in next(iter(cs))
